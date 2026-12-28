@@ -98,6 +98,8 @@ namespace VectorTrajectories.Core
 
         public int BodyIndex = -1;
         public double CaptureUT;
+        public bool HasAtmoEntry;
+        public double AtmoEntryUT;
         public bool HasImpact;
         public bool IsAtmosphericImpact;
         public double ImpactUT;
@@ -123,6 +125,8 @@ namespace VectorTrajectories.Core
             NeedsTerrainRefine = false;
             TerrainRefined = false;
             BodyIndex = -1;
+            HasAtmoEntry = false;
+            AtmoEntryUT = 0.0;
             HasImpact = false;
             IsAtmosphericImpact = false;
             ImpactUT = 0.0;

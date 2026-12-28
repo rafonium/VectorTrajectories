@@ -404,6 +404,18 @@ namespace VectorTrajectories.Core
             }
         }
 
+        public bool TryGetAtmoEntryUT(out double entryUT)
+        {
+            TrajectoryBuffer buf = _solver != null ? _solver.Published : null;
+            if (buf != null && buf.HasAtmoEntry)
+            {
+                entryUT = buf.AtmoEntryUT;
+                return true;
+            }
+            entryUT = 0.0;
+            return false;
+        }
+
         public void SetTargetKSC()
         {
             CelestialBody home = FlightGlobals.GetHomeBody();

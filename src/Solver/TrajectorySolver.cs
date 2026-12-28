@@ -211,6 +211,8 @@ namespace VectorTrajectories.Solver
                 }
 
                 // 3. Atmospheric entry: Adaptive RK4 integration!
+                outBuf.HasAtmoEntry = true;
+                outBuf.AtmoEntryUT = entryUT;
                 if (!startsInside)
                 {
                     if (!KeplerMath.Propagate(in kep, entryUT - curUT, out curPos, out curVel))

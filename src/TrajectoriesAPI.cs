@@ -117,6 +117,15 @@ namespace VectorTrajectories
             return true;
         }
 
+        public static bool TryGetAtmoEntryUT(out double entryUT)
+        {
+            var ctrl = VectorTrajectoriesController.Instance;
+            if (ctrl != null && ctrl.IsEngineActive)
+                return ctrl.TryGetAtmoEntryUT(out entryUT);
+            entryUT = 0.0;
+            return false;
+        }
+
         public static bool GetDescentBand(int index, out double displayDeg, out bool horizon, out bool retrograde)
         {
             var ctrl = VectorTrajectoriesController.Instance;
