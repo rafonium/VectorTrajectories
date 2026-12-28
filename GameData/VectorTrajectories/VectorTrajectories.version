@@ -1,0 +1,31 @@
+{
+  "NAME": "VectorTrajectories",
+  "URL": "https://raw.githubusercontent.com/rafonium/VectorTrajectories/main/GameData/VectorTrajectories/VectorTrajectories.version",
+  "DOWNLOAD": "https://github.com/rafonium/VectorTrajectories/releases",
+  "GITHUB": {
+    "USERNAME": "rafonium",
+    "REPOSITORY": "VectorTrajectories",
+    "ALLOW_PRE_RELEASE": true
+  },
+  "VERSION": {
+    "MAJOR": 0,
+    "MINOR": 1,
+    "PATCH": 0,
+    "BUILD": 0
+  },
+  "KSP_VERSION": {
+    "MAJOR": 1,
+    "MINOR": 12,
+    "PATCH": 5
+  },
+  "KSP_VERSION_MIN": {
+    "MAJOR": 1,
+    "MINOR": 12,
+    "PATCH": 0
+  },
+  "KSP_VERSION_MAX": {
+    "MAJOR": 1,
+    "MINOR": 12,
+    "PATCH": 99
+  }
+}

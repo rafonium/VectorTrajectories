@@ -1,0 +1,32 @@
+# Build outputs and compiled binaries
+src/bin/
+src/obj/
+**/bin/
+**/obj/
+*.dll
+*.pdb
+*.mdb
+*.zip
+
+# Local workspace agent metadata
+CONTEXT.md
+AGENTS.md
+
+# Local scratch work
+work/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# IDE and OS clutter
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.cache
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
+*.tmp

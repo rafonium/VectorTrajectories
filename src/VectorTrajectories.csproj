@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>VectorTrajectories</AssemblyName>
+    <RootNamespace>VectorTrajectories</RootNamespace>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <LangVersion>latest</LangVersion>
+
+    <!-- Core KSP 1.12.5 references only; FARRedux / FAR integration uses compiled reflection delegates (zero hard FAR dependency). -->
+    <KspUseCore>true</KspUseCore>
+    <KspUseUnityExtras>false</KspUseUnityExtras>
+    <KspUseHarmony>false</KspUseHarmony>
+    <KspUseClickThroughBlocker>false</KspUseClickThroughBlocker>
+    <KspUseToolbarControl>false</KspUseToolbarControl>
+    <KspUsePublicizer>false</KspUsePublicizer>
+
+    <!-- Safety guard: fail build if KSP/Unity/mod DLLs leak into output -->
+    <KspDevVerifyOutput>true</KspDevVerifyOutput>
+  </PropertyGroup>
+</Project>
