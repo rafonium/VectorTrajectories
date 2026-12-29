@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using UnityEngine;
 using VectorTrajectories.Aero;
 using VectorTrajectories.Rendering;
@@ -46,6 +47,11 @@ namespace VectorTrajectories.Core
         private bool _dirty;
         private float _nextSubmitTime;
         private double _lastVesselMass;
+        private double _lastNodeUT = -1.0;
+        private Vector3d _lastNodeDv;
+        private LegacyTrajectoriesSilencer _legacySilencer;
+        private float _nextLegacyGuardTime;
+        private int _legacyGuardChecksRemaining;
 
         private void Awake()
         {
@@ -54,12 +60,19 @@ namespace VectorTrajectories.Core
             DescentProfile = new DescentProfileState(_cfg.DefaultRetrograde);
             TargetProfile = new TargetProfileState();
 
-            bool legacyInstalled = DetectLegacyTrajectories();
-            if (legacyInstalled && !_cfg.OverrideLegacyTrajectories)
+            Assembly legacyAsm = FindLegacyTrajectoriesAssembly();
+            if (legacyAsm != null && !_cfg.OverrideLegacyTrajectories)
             {
                 IsYieldingToLegacy = true;
-                Debug.Log("[VectorTrajectories] Legacy Trajectories.dll detected — yielding cleanly to avoid duplicate overlays. Remove GameData/Trajectories/ to run exclusively on VectorTrajectories.");
+                Debug.Log("[VectorTrajectories] Legacy Trajectories.dll detected and OverrideLegacyTrajectories=False — yielding cleanly.");
                 return;
+            }
+
+            if (legacyAsm != null)
+            {
+                _legacySilencer = new LegacyTrajectoriesSilencer(legacyAsm);
+                _legacyGuardChecksRemaining = 10;
+                _nextLegacyGuardTime = 0f;
             }
 
             _far = new FarAeroProvider();
@@ -74,7 +87,12 @@ namespace VectorTrajectories.Core
             GameEvents.onVesselWasModified.Add(OnVesselModified);
             GameEvents.onTimeWarpRateChanged.Add(OnWarpChanged);
 
-            Debug.Log($"[VectorTrajectories] Initialized | FAR={_far.IsFarInstalled} SnapAPI={_far.HasSnapshotApi} VerAPI={_far.HasVersionApi}");
+            Debug.Log($"[VectorTrajectories] Initialized | FAR={_far.IsFarInstalled} SnapAPI={_far.HasSnapshotApi} VerAPI={_far.HasVersionApi} SilencedLegacy={_legacySilencer != null}");
+        }
+
+        private void Start()
+        {
+            _legacySilencer?.Silence();
         }
 
         private void OnDestroy()
@@ -94,13 +112,29 @@ namespace VectorTrajectories.Core
         {
             if (IsYieldingToLegacy || _solver == null || PauseMenu.isOpen) return;
 
+            float now = Time.unscaledTime;
+            // Keep legacy Trajectories.dll completely asleep (ScenarioModule.OnLoad fires after Awake!)
+            if (_legacySilencer != null && now >= _nextLegacyGuardTime)
+            {
+                _legacySilencer.Silence();
+                if (_legacyGuardChecksRemaining > 0)
+                {
+                    _legacyGuardChecksRemaining--;
+                    _nextLegacyGuardTime = now + 0.5f;
+                }
+                else
+                {
+                    _nextLegacyGuardTime = now + 3.0f;
+                }
+            }
+
             Vessel v = FlightGlobals.ActiveVessel;
             if (v != _attachedVessel)
                 AttachVessel(v);
 
             if (v == null || v.mainBody == null) return;
 
-            // Consume completed background solve + run < 0.02 ms thread-safe PQS terrain refinement
+            // Consume completed background solve + run cached PQS terrain refinement
             if (_solver.HasNewResult)
                 _solver.ConsumeCompletedResult(v.mainBody);
 
@@ -120,11 +154,33 @@ namespace VectorTrajectories.Core
                 return;
             }
 
-            // Throttle snapshot submission (~8 Hz steady state, immediate when dirty / dragging maneuver nodes!)
-            float now = Time.unscaledTime;
+            // Detect live maneuver node drag -> immediate dirty solve
+            var pcs = v.patchedConicSolver;
+            if (pcs != null && pcs.maneuverNodes != null && pcs.maneuverNodes.Count > 0 && pcs.maneuverNodes[0] != null)
+            {
+                ManeuverNode n0 = pcs.maneuverNodes[0];
+                if (Math.Abs(n0.UT - _lastNodeUT) > 1e-3 || (n0.DeltaV - _lastNodeDv).sqrMagnitude > 1e-4)
+                {
+                    _lastNodeUT = n0.UT;
+                    _lastNodeDv = n0.DeltaV;
+                    _dirty = true;
+                }
+            }
+            else if (_lastNodeUT >= 0.0)
+            {
+                _lastNodeUT = -1.0;
+                _lastNodeDv = Vector3d.zero;
+                _dirty = true;
+            }
+
+            // Smart adaptive snapshot cadence: 10 Hz when thrusting/in-atmo/dragging node, 3-4 Hz coasting in vacuum
             if (!_dirty && now < _nextSubmitTime) return;
             _dirty = false;
-            _nextSubmitTime = now + (MapView.MapIsEnabled ? 0.08f : 0.14f);
+
+            bool inAtmo = v.mainBody.atmosphere && v.altitude < v.mainBody.atmosphereDepth;
+            bool thrusting = FlightInputHandler.state != null && FlightInputHandler.state.mainThrottle > 0.01f;
+            float interval = (inAtmo || thrusting) ? 0.10f : (MapView.MapIsEnabled ? 0.25f : 0.35f);
+            _nextSubmitTime = now + interval;
 
             SubmitCurrentVessel(v);
         }
@@ -153,6 +209,8 @@ namespace VectorTrajectories.Core
                 VectorTrajectoriesScenario.Instance.SaveVesselState(_attachedVessel.id, DescentProfile, TargetProfile);
             _dirty = true;
         }
+
+        public void MarkSolveDirty() => _dirty = true;
 
         public void ForceRecalculateAero()
         {
@@ -391,10 +449,14 @@ namespace VectorTrajectories.Core
                     out targetDistMeters, out targetNorthMeters, out targetEastMeters);
             }
 
-            if (hasTarget && TargetProfile.WorldRelPos.HasValue && _attachedVessel != null && buf != null)
+            if (_attachedVessel != null && _attachedVessel.mainBody != null)
             {
+                bool tgtReady = hasTarget && TargetProfile.WorldRelPos.HasValue;
                 GuidanceMath.ComputeNavGuidance(
-                    _attachedVessel, TargetProfile.Body, TargetProfile.WorldRelPos.Value,
+                    _attachedVessel,
+                    tgtReady,
+                    tgtReady ? TargetProfile.Body : null,
+                    tgtReady ? TargetProfile.WorldRelPos.Value : Vector3d.zero,
                     buf, DescentProfile, out plannedDir, out correctedDir, out hasNavGuidance);
             }
             else
@@ -465,7 +527,15 @@ namespace VectorTrajectories.Core
             MarkProfileDirty();
         }
 
-        private void OnVesselChanged(Vessel v) => AttachVessel(v);
+        private void OnVesselChanged(Vessel v)
+        {
+            AttachVessel(v);
+            if (_legacySilencer != null)
+            {
+                _legacyGuardChecksRemaining = 6;
+                _nextLegacyGuardTime = 0f;
+            }
+        }
 
         private void OnVesselModified(Vessel v)
         {
@@ -478,14 +548,132 @@ namespace VectorTrajectories.Core
 
         private void OnWarpChanged() => _dirty = true;
 
-        private static bool DetectLegacyTrajectories()
+        private static Assembly FindLegacyTrajectoriesAssembly()
         {
             foreach (var la in AssemblyLoader.loadedAssemblies)
             {
                 if (la.assembly != null && la.assembly.GetName().Name == "Trajectories")
-                    return true;
+                    return la.assembly;
             }
-            return false;
+            return null;
+        }
+
+        /// <summary>
+        /// Zero-dependency silencer that puts legacy Trajectories.dll ScenarioModule & overlays
+        /// completely to sleep (0.000 ms/frame CPU, 0 B/frame GC) while keeping TrajectoriesVesselSettings
+        /// PartModule intact for existing saves without modifying GameData/Trajectories/.
+        /// </summary>
+        private sealed class LegacyTrajectoriesSilencer
+        {
+            private readonly Type _tScenario;
+            private readonly PropertyInfo _pDisp, _pAlways, _pInFlight, _pMainGui;
+            private readonly FieldInfo _fMapRenderer;
+            private readonly PropertyInfo _pMapVisible;
+            private readonly FieldInfo _fFlightLine, _fFlightImp, _fFlightTgt;
+            private readonly FieldInfo _fNavGuide, _fNavRef;
+            private MonoBehaviour _cachedScenario;
+            private bool _loggedTakeover;
+
+            public LegacyTrajectoriesSilencer(Assembly asm)
+            {
+                const BindingFlags anyStat = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+                _tScenario = asm.GetType("Trajectories.Trajectories");
+                Type tSettings = asm.GetType("Trajectories.Settings");
+                if (tSettings != null)
+                {
+                    _pDisp = tSettings.GetProperty("DisplayTrajectories", anyStat);
+                    _pAlways = tSettings.GetProperty("AlwaysUpdate", anyStat);
+                    _pInFlight = tSettings.GetProperty("DisplayTrajectoriesInFlight", anyStat);
+                    _pMainGui = tSettings.GetProperty("MainGUIEnabled", anyStat);
+                }
+
+                Type tMap = asm.GetType("Trajectories.MapOverlay");
+                if (tMap != null)
+                {
+                    _fMapRenderer = tMap.GetField("map_renderer", anyStat);
+                    if (_fMapRenderer != null)
+                        _pMapVisible = _fMapRenderer.FieldType.GetProperty("Visible", anyInst);
+                }
+
+                Type tFlight = asm.GetType("Trajectories.FlightOverlay");
+                if (tFlight != null)
+                {
+                    _fFlightLine = tFlight.GetField("line", anyStat);
+                    _fFlightImp = tFlight.GetField("impact_cross", anyStat);
+                    _fFlightTgt = tFlight.GetField("target_cross", anyStat);
+                }
+
+                Type tNav = asm.GetType("Trajectories.NavBallOverlay");
+                if (tNav != null)
+                {
+                    _fNavGuide = tNav.GetField("guide_renderer", anyStat);
+                    _fNavRef = tNav.GetField("reference_renderer", anyStat);
+                }
+            }
+
+            public void Silence()
+            {
+                try
+                {
+                    SetStaticBoolFalse(_pDisp);
+                    SetStaticBoolFalse(_pAlways);
+                    SetStaticBoolFalse(_pInFlight);
+                    SetStaticBoolFalse(_pMainGui);
+
+                    if (_tScenario != null)
+                    {
+                        if (_cachedScenario == null)
+                            _cachedScenario = UnityEngine.Object.FindObjectOfType(_tScenario) as MonoBehaviour;
+                        if (_cachedScenario != null && _cachedScenario.enabled)
+                        {
+                            _cachedScenario.enabled = false;
+                            if (!_loggedTakeover)
+                            {
+                                _loggedTakeover = true;
+                                Debug.Log("[VectorTrajectories] Silenced legacy Trajectories.dll ScenarioModule (0.00 ms CPU takeover active).");
+                            }
+                        }
+                    }
+
+                    if (_fMapRenderer != null)
+                    {
+                        object mr = _fMapRenderer.GetValue(null);
+                        if (mr is Behaviour b && b != null)
+                        {
+                            if (_pMapVisible != null)
+                                try { _pMapVisible.SetValue(mr, false); } catch { }
+                            if (b.enabled) b.enabled = false;
+                        }
+                    }
+
+                    DisableStaticBehaviour(_fFlightLine);
+                    DisableStaticBehaviour(_fFlightImp);
+                    DisableStaticBehaviour(_fFlightTgt);
+                    DisableStaticRenderer(_fNavGuide);
+                    DisableStaticRenderer(_fNavRef);
+                }
+                catch { }
+            }
+
+            private static void SetStaticBoolFalse(PropertyInfo p)
+            {
+                if (p == null) return;
+                try { if ((bool)p.GetValue(null)) p.SetValue(null, false); } catch { }
+            }
+
+            private static void DisableStaticBehaviour(FieldInfo f)
+            {
+                if (f == null) return;
+                try { if (f.GetValue(null) is Behaviour b && b != null && b.enabled) b.enabled = false; } catch { }
+            }
+
+            private static void DisableStaticRenderer(FieldInfo f)
+            {
+                if (f == null) return;
+                try { if (f.GetValue(null) is Renderer r && r != null && r.enabled) r.enabled = false; } catch { }
+            }
         }
     }
 

@@ -30,6 +30,13 @@ namespace VectorTrajectories.Solver
         private readonly Thread _workerThread;
         private readonly Stopwatch _sw = new Stopwatch();
         private int _totalErrors;
+        private int _solveCounter;
+
+        // Cached main-thread PQS terrain hit so steady impact coordinates require 0 PQS calls!
+        private int _lastRefBodyIdx = -1;
+        private double _lastRawImpLat;
+        private double _lastRawImpLon;
+        private double _lastRefGroundR;
 
         public TrajectoryBuffer Published => _published;
         public bool HasNewResult => _hasNewResult;
@@ -135,6 +142,7 @@ namespace VectorTrajectories.Solver
         private void SolveInternal(SolveRequest req, TrajectoryBuffer outBuf)
         {
             outBuf.Reset();
+            outBuf.SolveSeq = ++_solveCounter;
             outBuf.CaptureUT = req.CaptureUT;
             outBuf.AeroModelName = req.UseFar ? (req.FarOffMainThread ? "FAR·Burst" : "FAR") : "Stock";
             outBuf.IsFarBurst = req.UseFar && req.FarOffMainThread;
@@ -513,89 +521,144 @@ namespace VectorTrajectories.Solver
             outBuf.ImpactHorizSpeed = (surfVel - up * vDot).magnitude;
         }
 
-        private static void RefineTerrainImpactOnMainThread(TrajectoryBuffer buf, CelestialBody body)
+        private void RefineTerrainImpactOnMainThread(TrajectoryBuffer buf, CelestialBody body)
         {
             if (body.pqsController == null || buf.TerrainTailCount < 2)
                 return;
 
             try
             {
-                int hitIdx = -1;
-                double prevClearance = 0.0;
+                double rawLat = buf.ImpactLat;
+                double rawLon = buf.ImpactLon;
+                int n = buf.TerrainTailCount;
 
-                for (int i = 0; i < buf.TerrainTailCount; i++)
+                // Fast path: if raw impact moved < 0.004 deg on same body, reuse cached ground radius (0 PQS calls!)
+                if (buf.HasImpact && _lastRefBodyIdx == body.flightGlobalsIndex &&
+                    Math.Abs(rawLat - _lastRawImpLat) < 0.004 &&
+                    Math.Abs(rawLon - _lastRawImpLon) < 0.004 &&
+                    _lastRefGroundR > 100.0)
                 {
-                    TrajectorySample s = buf.TerrainTail[i];
-                    double groundR = QuerySurfaceRadius(body, s.BodyFixedRelPos);
-                    double clearance = s.BodyFixedRelPos.magnitude - groundR;
-                    if (i > 0 && clearance <= 0.0)
+                    int cHit = -1;
+                    for (int i = 1; i < n; i++)
                     {
-                        hitIdx = i;
-                        break;
+                        if (buf.TerrainTail[i].BodyFixedRelPos.magnitude <= _lastRefGroundR)
+                        {
+                            cHit = i;
+                            break;
+                        }
                     }
-                    prevClearance = clearance;
+
+                    if (cHit >= 1)
+                    {
+                        TrajectorySample cs0 = buf.TerrainTail[cHit - 1];
+                        TrajectorySample cs1 = buf.TerrainTail[cHit];
+                        double r0 = cs0.BodyFixedRelPos.magnitude;
+                        double r1 = cs1.BodyFixedRelPos.magnitude;
+                        double ct = Math.Max(0.0, Math.Min(1.0, (r0 - _lastRefGroundR) / Math.Max(1e-6, r0 - r1)));
+                        CommitRefinedImpact(buf, body, cs0, cs1, ct);
+                        return;
+                    }
+                    UpdateLatLonFromBody(buf, body);
+                    return;
                 }
 
-                if (hitIdx < 1)
+                // Binary search over TerrainTail (~5 PQS calls instead of 32 linear calls!)
+                double lastGroundR = QuerySurfaceRadius(body, buf.TerrainTail[n - 1].BodyFixedRelPos);
+                if (buf.TerrainTail[n - 1].BodyFixedRelPos.magnitude > lastGroundR)
                 {
-                    // Check if even first sample was below terrain, else keep sea-level impact
+                    // Never crossed terrain inside tail -> keep sea-level impact
+                    _lastRefBodyIdx = body.flightGlobalsIndex;
+                    _lastRawImpLat = rawLat;
+                    _lastRawImpLon = rawLon;
+                    _lastRefGroundR = lastGroundR;
                     if (!buf.HasImpact) return;
                     UpdateLatLonFromBody(buf, body);
                     return;
                 }
 
-                TrajectorySample s0 = buf.TerrainTail[hitIdx - 1];
-                TrajectorySample s1 = buf.TerrainTail[hitIdx];
+                int bLo = 0;
+                int bHi = n - 1;
+                double hiGroundR = lastGroundR;
+                while (bHi - bLo > 1)
+                {
+                    int mid = (bLo + bHi) >> 1;
+                    TrajectorySample sm = buf.TerrainTail[mid];
+                    double gR = QuerySurfaceRadius(body, sm.BodyFixedRelPos);
+                    if (sm.BodyFixedRelPos.magnitude <= gR)
+                    {
+                        bHi = mid;
+                        hiGroundR = gR;
+                    }
+                    else
+                    {
+                        bLo = mid;
+                    }
+                }
 
-                // 8-step bisection between s0 (above terrain) and s1 (below terrain): < 0.02 ms total!
+                TrajectorySample s0 = buf.TerrainTail[bLo];
+                TrajectorySample s1 = buf.TerrainTail[bHi];
+
+                // 5-step sub-segment bisection (~1-2m accuracy, max 10 PQS calls total!)
                 double lo = 0.0, hi = 1.0;
-                for (int iter = 0; iter < 8; iter++)
+                double finalGroundR = hiGroundR;
+                for (int iter = 0; iter < 5; iter++)
                 {
                     double mid = (lo + hi) * 0.5;
                     Vector3d pMid = s0.BodyFixedRelPos + (s1.BodyFixedRelPos - s0.BodyFixedRelPos) * mid;
                     double groundR = QuerySurfaceRadius(body, pMid);
+                    finalGroundR = groundR;
                     if (pMid.magnitude <= groundR) hi = mid;
                     else lo = mid;
                 }
 
                 double t = (lo + hi) * 0.5;
-                Vector3d impFixed = s0.BodyFixedRelPos + (s1.BodyFixedRelPos - s0.BodyFixedRelPos) * t;
-                Vector3d impRaw = s0.InertialRelPos + (s1.InertialRelPos - s0.InertialRelPos) * t;
-                Vector3d impVel = s0.OrbitalVelocity + (s1.OrbitalVelocity - s0.OrbitalVelocity) * t;
-                double impUT = s0.UT + (s1.UT - s0.UT) * t;
+                CommitRefinedImpact(buf, body, s0, s1, t);
 
-                buf.HasImpact = true;
-                buf.ImpactUT = impUT;
-                buf.RawImpactRelPos = impRaw;
-                buf.ImpactBodyFixedRelPos = impFixed;
-                buf.ImpactBodyLocalPos = body.transform.InverseTransformDirection(impFixed);
-                buf.ImpactOrbitalVel = impVel;
-
-                // Trim trajectory line cleanly to exact terrain impact point!
-                while (buf.PointCount > 1 && buf.Points[buf.PointCount - 1].UT > impUT)
-                    buf.PointCount--;
-                if (buf.PointCount < TrajectoryBuffer.MaxPoints)
-                {
-                    buf.Points[buf.PointCount++] = new TrajectorySample
-                    {
-                        InertialRelPos = impRaw,
-                        BodyFixedRelPos = impFixed,
-                        OrbitalVelocity = impVel,
-                        UT = impUT,
-                        GLoad = s1.GLoad,
-                        IsAtmospheric = s1.IsAtmospheric
-                    };
-                }
-
-                UpdateLatLonFromBody(buf, body);
-
-                Vector3d surfVel = impVel - body.getRFrmVel(body.position + impRaw);
-                Vector3d up = impRaw.normalized;
-                double vDot = Vector3d.Dot(surfVel, up);
-                buf.ImpactVertSpeed = -vDot;
-                buf.ImpactHorizSpeed = (surfVel - up * vDot).magnitude;
+                _lastRefBodyIdx = body.flightGlobalsIndex;
+                _lastRawImpLat = rawLat;
+                _lastRawImpLon = rawLon;
+                _lastRefGroundR = finalGroundR;
             }
             catch { /* safe fallback to sea-level impact */ }
+        }
+
+        private static void CommitRefinedImpact(TrajectoryBuffer buf, CelestialBody body, in TrajectorySample s0, in TrajectorySample s1, double t)
+        {
+            Vector3d impFixed = s0.BodyFixedRelPos + (s1.BodyFixedRelPos - s0.BodyFixedRelPos) * t;
+            Vector3d impRaw = s0.InertialRelPos + (s1.InertialRelPos - s0.InertialRelPos) * t;
+            Vector3d impVel = s0.OrbitalVelocity + (s1.OrbitalVelocity - s0.OrbitalVelocity) * t;
+            double impUT = s0.UT + (s1.UT - s0.UT) * t;
+
+            buf.HasImpact = true;
+            buf.ImpactUT = impUT;
+            buf.RawImpactRelPos = impRaw;
+            buf.ImpactBodyFixedRelPos = impFixed;
+            buf.ImpactBodyLocalPos = body.transform.InverseTransformDirection(impFixed);
+            buf.ImpactOrbitalVel = impVel;
+
+            // Trim trajectory line cleanly to exact terrain impact point!
+            while (buf.PointCount > 1 && buf.Points[buf.PointCount - 1].UT > impUT)
+                buf.PointCount--;
+            if (buf.PointCount < TrajectoryBuffer.MaxPoints)
+            {
+                buf.Points[buf.PointCount++] = new TrajectorySample
+                {
+                    InertialRelPos = impRaw,
+                    BodyFixedRelPos = impFixed,
+                    OrbitalVelocity = impVel,
+                    UT = impUT,
+                    GLoad = s1.GLoad,
+                    IsAtmospheric = s1.IsAtmospheric
+                };
+            }
+
+            UpdateLatLonFromBody(buf, body);
+
+            Vector3d surfVel = impVel - body.getRFrmVel(body.position + impRaw);
+            Vector3d up = impRaw.normalized;
+            double vDot = Vector3d.Dot(surfVel, up);
+            buf.ImpactVertSpeed = -vDot;
+            buf.ImpactHorizSpeed = (surfVel - up * vDot).magnitude;
         }
 
         private static void UpdateLatLonFromBody(TrajectoryBuffer buf, CelestialBody body)

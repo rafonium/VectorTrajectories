@@ -22,7 +22,7 @@ namespace VectorTrajectories.Core
         public bool DefaultRetrograde = true;
         public double IntegrationStepSize = 1.5;
         public int MaxPatchCount = 4;
-        public bool OverrideLegacyTrajectories = false;
+        public bool OverrideLegacyTrajectories = true;
 
         private string _path;
 
@@ -34,7 +34,7 @@ namespace VectorTrajectories.Core
                 Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? KSPUtil.ApplicationRootPath,
                 "PluginData");
             if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-            Instance._path = Path.Combine(dir, "settings.cfg");
+            Instance._path = Path.Combine(dir, "vector_trajectories.cfg");
             Instance.Load();
             return Instance;
         }

@@ -17,7 +17,7 @@ namespace VectorTrajectories
         public static bool DisplayTrajectories
         {
             get => TrajectoriesSettings.Instance != null && TrajectoriesSettings.Instance.DisplayTrajectories;
-            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.DisplayTrajectories = value; TrajectoriesSettings.Instance.Save(); } }
+            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.DisplayTrajectories = value; TrajectoriesSettings.Instance.Save(); VectorTrajectoriesController.Instance?.MarkSolveDirty(); } }
         }
 
         public static bool DisplayInFlight
@@ -29,19 +29,19 @@ namespace VectorTrajectories
         public static bool BodyFixedMode
         {
             get => TrajectoriesSettings.Instance != null && TrajectoriesSettings.Instance.BodyFixedMode;
-            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.BodyFixedMode = value; TrajectoriesSettings.Instance.Save(); } }
+            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.BodyFixedMode = value; TrajectoriesSettings.Instance.Save(); VectorTrajectoriesController.Instance?.MarkSolveDirty(); } }
         }
 
         public static bool DisplayComplete
         {
             get => TrajectoriesSettings.Instance != null && TrajectoriesSettings.Instance.DisplayComplete;
-            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.DisplayComplete = value; TrajectoriesSettings.Instance.Save(); } }
+            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.DisplayComplete = value; TrajectoriesSettings.Instance.Save(); VectorTrajectoriesController.Instance?.MarkSolveDirty(); } }
         }
 
         public static bool UseCache
         {
             get => TrajectoriesSettings.Instance == null || TrajectoriesSettings.Instance.UseCache;
-            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.UseCache = value; TrajectoriesSettings.Instance.Save(); } }
+            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.UseCache = value; TrajectoriesSettings.Instance.Save(); VectorTrajectoriesController.Instance?.MarkSolveDirty(); } }
         }
 
         public static bool AutoUpdateAero
@@ -59,13 +59,13 @@ namespace VectorTrajectories
         public static double IntegrationStepSize
         {
             get => TrajectoriesSettings.Instance != null ? TrajectoriesSettings.Instance.IntegrationStepSize : 1.5;
-            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.IntegrationStepSize = Math.Max(0.25, Math.Min(5.0, value)); TrajectoriesSettings.Instance.Save(); } }
+            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.IntegrationStepSize = Math.Max(0.25, Math.Min(5.0, value)); TrajectoriesSettings.Instance.Save(); VectorTrajectoriesController.Instance?.MarkSolveDirty(); } }
         }
 
         public static int MaxPatchCount
         {
             get => TrajectoriesSettings.Instance != null ? TrajectoriesSettings.Instance.MaxPatchCount : 4;
-            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.MaxPatchCount = Math.Max(1, Math.Min(4, value)); TrajectoriesSettings.Instance.Save(); } }
+            set { if (TrajectoriesSettings.Instance != null) { TrajectoriesSettings.Instance.MaxPatchCount = Math.Max(1, Math.Min(4, value)); TrajectoriesSettings.Instance.Save(); VectorTrajectoriesController.Instance?.MarkSolveDirty(); } }
         }
 
         /// <summary>

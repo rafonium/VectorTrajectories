@@ -151,23 +151,31 @@ namespace VectorTrajectories.Core
                 double t = Math.Min(1.0, (frac - 0.5) * 2.0);
                 double a0 = DescentBand.EvaluateBandAoA(in high, relPos, airVel);
                 double a1 = DescentBand.EvaluateBandAoA(in entry, relPos, airVel);
-                return a0 + (a1 - a0) * t;
+                return LerpAngleRad(a0, a1, t);
             }
             if (frac > 0.25)
             {
                 double t = frac * 4.0 - 1.0;
                 double a0 = DescentBand.EvaluateBandAoA(in low, relPos, airVel);
                 double a1 = DescentBand.EvaluateBandAoA(in high, relPos, airVel);
-                return a0 + (a1 - a0) * t;
+                return LerpAngleRad(a0, a1, t);
             }
             if (frac > 0.05)
             {
                 double t = (frac - 0.05) * 5.0;
                 double a0 = DescentBand.EvaluateBandAoA(in final, relPos, airVel);
                 double a1 = DescentBand.EvaluateBandAoA(in low, relPos, airVel);
-                return a0 + (a1 - a0) * t;
+                return LerpAngleRad(a0, a1, t);
             }
             return DescentBand.EvaluateBandAoA(in final, relPos, airVel);
+        }
+
+        private static double LerpAngleRad(double a0, double a1, double t)
+        {
+            double diff = a1 - a0;
+            while (diff > Math.PI) diff -= Math.PI * 2.0;
+            while (diff < -Math.PI) diff += Math.PI * 2.0;
+            return a0 + diff * t;
         }
     }
 }

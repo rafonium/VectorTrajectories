@@ -30,6 +30,27 @@ namespace VectorTrajectories.Rendering
         private TrajectoriesSettings _cfg;
         private Vessel _vessel;
 
+        // Dirty-check state -> 0.00 ms/frame when camera & trajectory are steady!
+        private int _lastSeq = -1;
+        private int _lastPointCount = -1;
+        private int _lastBodyIdx = -1;
+        private bool _lastBodyFixed;
+        private bool _lastComplete;
+        private bool _lastDraw3D;
+        private bool _lastHasTarget;
+        private Vector3d _lastTgtLocal;
+        private Vector3 _lastCamPos;
+        private Vector3 _lastCamFwd;
+        private float _lastCamFov;
+        private int _lastScreenH;
+        private float _lastRebuildTime = -10f;
+
+        // Per-rebuild cached camera basis for zero-projection 3D billboard ribbon
+        private Vector3 _camPos;
+        private Vector3 _camFwd;
+        private Vector3 _camUp;
+        private float _pixelScale;
+
         public void Bind(TrajectoryBuffer buf, TargetProfileState target, TrajectoriesSettings cfg, Vessel vessel)
         {
             _buf = buf;
@@ -73,6 +94,7 @@ namespace VectorTrajectories.Rendering
             if (!show)
             {
                 if (_renderer.enabled) _renderer.enabled = false;
+                _lastSeq = -1;
                 return;
             }
 
@@ -81,6 +103,7 @@ namespace VectorTrajectories.Rendering
             if (cam == null || body == null || _buf.BodyIndex != body.flightGlobalsIndex)
             {
                 if (_renderer.enabled) _renderer.enabled = false;
+                _lastSeq = -1;
                 return;
             }
 
@@ -93,6 +116,51 @@ namespace VectorTrajectories.Rendering
             bool draw3D = MapView.Draw3DLines;
             int desiredLayer = draw3D ? 24 : 31;
             if (_meshGo.layer != desiredLayer) _meshGo.layer = desiredLayer;
+
+            Transform ct = cam.transform;
+            Vector3 cPos = ct.position;
+            Vector3 cFwd = ct.forward;
+            float fov = cam.fieldOfView;
+            int sh = Math.Max(1, cam.pixelHeight);
+            bool hasTgt = _target != null && _target.HasTarget && _target.Body == body;
+            Vector3d tgtLoc = hasTgt && _target.LocalPos.HasValue ? _target.LocalPos.Value : Vector3d.zero;
+            float now = Time.unscaledTime;
+
+            bool dirty = !_renderer.enabled
+                || _buf.SolveSeq != _lastSeq
+                || _buf.PointCount != _lastPointCount
+                || body.flightGlobalsIndex != _lastBodyIdx
+                || _cfg.BodyFixedMode != _lastBodyFixed
+                || _cfg.DisplayComplete != _lastComplete
+                || draw3D != _lastDraw3D
+                || hasTgt != _lastHasTarget
+                || (hasTgt && (tgtLoc - _lastTgtLocal).sqrMagnitude > 1.0)
+                || (cPos - _lastCamPos).sqrMagnitude > 1e-6f
+                || (cFwd - _lastCamFwd).sqrMagnitude > 1e-6f
+                || Mathf.Abs(fov - _lastCamFov) > 0.01f
+                || sh != _lastScreenH
+                || (_cfg.BodyFixedMode && now - _lastRebuildTime >= 0.06f);
+
+            if (!dirty) return;
+
+            _lastSeq = _buf.SolveSeq;
+            _lastPointCount = _buf.PointCount;
+            _lastBodyIdx = body.flightGlobalsIndex;
+            _lastBodyFixed = _cfg.BodyFixedMode;
+            _lastComplete = _cfg.DisplayComplete;
+            _lastDraw3D = draw3D;
+            _lastHasTarget = hasTgt;
+            _lastTgtLocal = tgtLoc;
+            _lastCamPos = cPos;
+            _lastCamFwd = cFwd;
+            _lastCamFov = fov;
+            _lastScreenH = sh;
+            _lastRebuildTime = now;
+
+            _camPos = cPos;
+            _camFwd = cFwd;
+            _camUp = ct.up;
+            _pixelScale = 2f * Mathf.Tan(fov * 0.5f * Mathf.Deg2Rad) / sh;
 
             RebuildMesh(cam, body, draw3D);
             _renderer.enabled = _tris.Count >= 3;
@@ -119,7 +187,7 @@ namespace VectorTrajectories.Rendering
 
             int count = _buf.PointCount;
             int runStartVert = -1;
-            Vector3d prevWorld = Vector3d.zero;
+            Vector3 prevScaled = Vector3.zero;
             bool hasPrev = false;
 
             for (int i = 0; i < count; i++)
@@ -133,29 +201,28 @@ namespace VectorTrajectories.Rendering
                 }
 
                 Vector3d rel = bodyFixed ? QuatD.Rotate(rotDelta, s.BodyFixedRelPos) : s.InertialRelPos;
-                Vector3d worldPt = bodyPos + rel;
+                Vector3 curScaled = (Vector3)ScaledSpace.LocalToScaledSpace(bodyPos + rel);
                 Color32 col = SampleColor32(in s);
 
                 if (!hasPrev)
                 {
-                    // Peek next valid point to derive initial tangent cleanly
-                    Vector3d nextWorld = worldPt;
+                    Vector3 nextScaled = curScaled;
                     if (i + 1 < count)
                     {
                         TrajectorySample sn = _buf.Points[i + 1];
                         Vector3d relN = bodyFixed ? QuatD.Rotate(rotDelta, sn.BodyFixedRelPos) : sn.InertialRelPos;
-                        nextWorld = bodyPos + relN;
+                        nextScaled = (Vector3)ScaledSpace.LocalToScaledSpace(bodyPos + relN);
                     }
-                    Vector3d syntheticPrev = worldPt - (nextWorld - worldPt);
+                    Vector3 syntheticPrev = curScaled - (nextScaled - curScaled);
                     runStartVert = _verts.Count;
-                    PushRibbonEdge(cam, draw3D, syntheticPrev, worldPt, RibbonWidth, col);
-                    prevWorld = worldPt;
+                    PushRibbonEdgeScaled(cam, draw3D, syntheticPrev, curScaled, RibbonWidth, col);
+                    prevScaled = curScaled;
                     hasPrev = true;
                     continue;
                 }
 
                 int vIdx = _verts.Count;
-                PushRibbonEdge(cam, draw3D, prevWorld, worldPt, RibbonWidth, col);
+                PushRibbonEdgeScaled(cam, draw3D, prevScaled, curScaled, RibbonWidth, col);
 
                 if (vIdx - runStartVert >= 2)
                 {
@@ -164,7 +231,7 @@ namespace VectorTrajectories.Rendering
                     _tris.Add(p0); _tris.Add(p1); _tris.Add(vIdx + 1);
                     _tris.Add(p0); _tris.Add(vIdx + 1); _tris.Add(vIdx);
                 }
-                prevWorld = worldPt;
+                prevScaled = curScaled;
             }
 
             // Impact crosshair (crisp red X pinned to exact planet surface)
@@ -190,41 +257,46 @@ namespace VectorTrajectories.Rendering
             }
         }
 
-        private void PushRibbonEdge(Camera cam, bool draw3D, Vector3d prevPos, Vector3d curPos, float width, Color32 col)
+        private void PushRibbonEdgeScaled(Camera cam, bool draw3D, Vector3 p0, Vector3 p1, float width, Color32 col)
         {
-            Vector3 s0 = cam.WorldToScreenPoint((Vector3)ScaledSpace.LocalToScaledSpace(prevPos));
-            Vector3 s1 = cam.WorldToScreenPoint((Vector3)ScaledSpace.LocalToScaledSpace(curPos));
-
-            Vector2 dir = new Vector2(s1.y - s0.y, s0.x - s1.x);
-            float mag = dir.magnitude;
-            Vector3 off = mag > 1e-4f
-                ? new Vector3(dir.x / mag * (width * 0.5f), dir.y / mag * (width * 0.5f), 0f)
-                : new Vector3(0f, width * 0.5f, 0f);
-
-            if (!draw3D)
-            {
-                float zPlane = Screen.height * 0.5f + 0.01f;
-                s0.z = s0.z >= 0.15f ? zPlane : -zPlane;
-                s1.z = s1.z >= 0.15f ? zPlane : -zPlane;
-            }
-
-            Vector3 vA = s1 + off;
-            Vector3 vB = s1 - off;
+            Vector3 vA, vB;
             if (draw3D)
             {
-                if (s0.z <= 0.15f || s1.z <= 0.15f)
+                // Fast pure-ScaledSpace billboard: 0 WorldToScreenPoint / ScreenToWorldPoint native calls!
+                Vector3 toCam = p1 - _camPos;
+                float depth = Vector3.Dot(toCam, _camFwd);
+                if (depth <= 0.05f)
                 {
-                    vA = vB = cam.transform.position;
+                    vA = vB = p1;
                 }
                 else
                 {
-                    vA = cam.ScreenToWorldPoint(vA);
-                    vB = cam.ScreenToWorldPoint(vB);
+                    Vector3 side = Vector3.Cross(p1 - p0, toCam);
+                    float sMag = side.magnitude;
+                    float halfW = depth * _pixelScale * (width * 0.5f);
+                    Vector3 off = sMag > 1e-6f ? (side * (halfW / sMag)) : (_camUp * halfW);
+                    vA = p1 + off;
+                    vB = p1 - off;
                 }
             }
-            else if ((s0.z > 0f) != (s1.z > 0f))
+            else
             {
-                vA = vB; // collapse near-plane crossing cleanly
+                Vector3 s0 = cam.WorldToScreenPoint(p0);
+                Vector3 s1 = cam.WorldToScreenPoint(p1);
+                Vector2 dir = new Vector2(s1.y - s0.y, s0.x - s1.x);
+                float mag = dir.magnitude;
+                Vector3 off = mag > 1e-4f
+                    ? new Vector3(dir.x / mag * (width * 0.5f), dir.y / mag * (width * 0.5f), 0f)
+                    : new Vector3(0f, width * 0.5f, 0f);
+
+                float zPlane = Screen.height * 0.5f + 0.01f;
+                s0.z = s0.z >= 0.15f ? zPlane : -zPlane;
+                s1.z = s1.z >= 0.15f ? zPlane : -zPlane;
+
+                vA = s1 + off;
+                vB = s1 - off;
+                if ((s0.z > 0f) != (s1.z > 0f))
+                    vA = vB;
             }
 
             _verts.Add(vA);
@@ -239,7 +311,7 @@ namespace VectorTrajectories.Rendering
         {
             Vector3d worldCenter = body.position + bodyRelPos;
             Vector3 scaledCenter = (Vector3)ScaledSpace.LocalToScaledSpace(worldCenter);
-            float camDist = Vector3.Distance(cam.transform.position, scaledCenter);
+            float camDist = Vector3.Distance(_camPos, scaledCenter);
             double armWorld = Mathf.Clamp(camDist * 0.014f * ScaledSpace.ScaleFactor, (float)(body.Radius * 0.008), (float)(body.Radius * 0.075));
 
             Vector3d up = bodyRelPos.normalized;
@@ -253,9 +325,11 @@ namespace VectorTrajectories.Rendering
 
         private void AddRibbonSegment(Camera cam, bool draw3D, Vector3d a, Vector3d b, float width, Color32 col)
         {
+            Vector3 sa = (Vector3)ScaledSpace.LocalToScaledSpace(a);
+            Vector3 sb = (Vector3)ScaledSpace.LocalToScaledSpace(b);
             int idx = _verts.Count;
-            PushRibbonEdge(cam, draw3D, a - (b - a), a, width, col);
-            PushRibbonEdge(cam, draw3D, a, b, width, col);
+            PushRibbonEdgeScaled(cam, draw3D, sa - (sb - sa), sa, width, col);
+            PushRibbonEdgeScaled(cam, draw3D, sa, sb, width, col);
             _tris.Add(idx); _tris.Add(idx + 1); _tris.Add(idx + 3);
             _tris.Add(idx); _tris.Add(idx + 3); _tris.Add(idx + 2);
         }

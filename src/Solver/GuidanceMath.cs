@@ -10,8 +10,14 @@ namespace VectorTrajectories.Solver
     /// </summary>
     public static class GuidanceMath
     {
+        /// <summary>
+        /// Computes planned entry attitude from the 4-band DescentProfile (ALWAYS valid whenever moving,
+        /// even without a landing target or predicted impact!) and adds proportional downrange/crossrange
+        /// steering toward targetWorldRelPos when a landing target + atmospheric impact are both active.
+        /// </summary>
         public static void ComputeNavGuidance(
             Vessel vessel,
+            bool hasTarget,
             CelestialBody targetBody,
             Vector3d targetWorldRelPos,
             TrajectoryBuffer traj,
@@ -24,21 +30,21 @@ namespace VectorTrajectories.Solver
             correctedWorldDir = Vector3.zero;
             valid = false;
 
-            if (vessel == null || targetBody == null || traj == null || !traj.HasImpact ||
-                vessel.mainBody != targetBody || traj.BodyIndex != targetBody.flightGlobalsIndex)
+            if (vessel == null || vessel.mainBody == null || profile == null)
                 return;
 
-            Vector3d pos = vessel.GetWorldPos3D() - targetBody.position;
-            Vector3d airVel = vessel.obt_velocity - targetBody.getRFrmVel(targetBody.position + pos);
+            CelestialBody body = vessel.mainBody;
+            Vector3d pos = vessel.GetWorldPos3D() - body.position;
+            Vector3d airVel = vessel.obt_velocity - body.getRFrmVel(body.position + pos);
             if (airVel.sqrMagnitude < 1.0) return;
 
             Vector3d up = pos.normalized;
-            Vector3d velRight = Vector3d.Cross(airVel, up);
-            if (velRight.sqrMagnitude < 1e-10) return;
-            velRight.Normalize();
+            Vector3d velLeft = Vector3d.Cross(airVel, up);
+            if (velLeft.sqrMagnitude < 1e-10) return;
+            velLeft.Normalize();
 
-            double alt = pos.magnitude - targetBody.Radius;
-            double atmoD = targetBody.atmosphere ? targetBody.atmosphereDepth : 1.0;
+            double alt = pos.magnitude - body.Radius;
+            double atmoD = body.atmosphere ? body.atmosphereDepth : 1.0;
             DescentBandSnapshot e = profile.Entry.Snapshot();
             DescentBandSnapshot h = profile.High.Snapshot();
             DescentBandSnapshot l = profile.Low.Snapshot();
@@ -46,20 +52,25 @@ namespace VectorTrajectories.Solver
             double aoa = DescentProfileState.EvaluateAoA(alt, atmoD, pos, airVel, in e, in h, in l, in f);
 
             Vector3d velNorm = airVel.normalized;
-            Vector3d velUp = Vector3d.Cross(velRight, velNorm).normalized;
+            // In Unity's left-handed coords: Cross(Cross(vel, up), vel) points zenith-ward perpendicular to velocity.
+            Vector3d velUp = Vector3d.Cross(velLeft, velNorm).normalized;
             Vector3d refDir = (velNorm * Math.Cos(aoa) + velUp * Math.Sin(aoa)).normalized;
 
             plannedWorldDir = new Vector3((float)refDir.x, (float)refDir.y, (float)refDir.z);
+            correctedWorldDir = plannedWorldDir;
+            valid = true;
+
+            if (!hasTarget || targetBody == null || targetBody != body ||
+                traj == null || !traj.HasImpact || !traj.IsAtmosphericImpact ||
+                traj.BodyIndex != body.flightGlobalsIndex)
+                return;
 
             // Compute proportional downrange + crossrange steering toward targetWorldRelPos
-            Vector3d impactRel = targetBody.transform.TransformDirection(traj.ImpactBodyLocalPos);
+            Vector3d impactRel = body.transform.TransformDirection(traj.ImpactBodyLocalPos);
             Vector3d crossBasis = Vector3d.Cross(traj.ImpactOrbitalVel, impactRel);
-            if (crossBasis.sqrMagnitude < 1e-10 || !traj.IsAtmosphericImpact)
-            {
-                correctedWorldDir = plannedWorldDir;
-                valid = true;
+            if (crossBasis.sqrMagnitude < 1e-10)
                 return;
-            }
+
             crossBasis.Normalize();
             Vector3d downBasis = Vector3d.Cross(crossBasis, impactRel).normalized;
             Vector3d err = targetWorldRelPos - impactRel;
@@ -72,10 +83,9 @@ namespace VectorTrajectories.Solver
             cx = Math.Max(-1.0, Math.Min(1.0, cx));
             cy = Math.Max(-1.0, Math.Min(1.0, cy));
 
-            Vector3d refUp = Vector3d.Cross(velRight, refDir).normalized;
-            Vector3d corr = (refDir + refUp * cy + velRight * cx).normalized;
+            Vector3d refUp = Vector3d.Cross(velLeft, refDir).normalized;
+            Vector3d corr = (refDir + refUp * cy + velLeft * cx).normalized;
             correctedWorldDir = new Vector3((float)corr.x, (float)corr.y, (float)corr.z);
-            valid = true;
         }
 
         public static void ComputeTargetError(

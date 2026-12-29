@@ -96,6 +96,7 @@ namespace VectorTrajectories.Core
         public bool NeedsTerrainRefine;
         public bool TerrainRefined;
 
+        public int SolveSeq;
         public int BodyIndex = -1;
         public double CaptureUT;
         public bool HasAtmoEntry;
