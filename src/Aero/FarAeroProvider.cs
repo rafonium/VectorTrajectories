@@ -176,6 +176,8 @@ namespace VectorTrajectories.Aero
         /// <summary>
         /// Worker-thread-safe FAR aerodynamic force evaluation at a predicted trajectory point.
         /// Uses either the lazy 24x19x20 worker cache (normalized by rho*v^2) or direct exact FARVesselSnapshot!
+        /// Optional liftCosScale scales vertical lift by cos(effectiveBank) for S-turn reentry prediction
+        /// with ZERO extra FAR snapshot calls or cache dimensions!
         /// Returns force in kN in the predicted point's world frame.
         /// </summary>
         public Vector3d EvaluateForceWorker(
@@ -186,7 +188,8 @@ namespace VectorTrajectories.Aero
             double altitude,
             double angleOfAttack,
             double ut,
-            StockAeroData atmoTable)
+            StockAeroData atmoTable,
+            double liftCosScale = 1.0)
         {
             if (altitude >= patch.AtmoDepth || !patch.HasAtmosphere)
                 return Vector3d.zero;
@@ -201,7 +204,19 @@ namespace VectorTrajectories.Aero
             {
                 // EXACT mode: compute real lat/lon/alt at UT and evaluate FARVesselSnapshot directly!
                 Vector3d latLonAlt = ComputeBodyLatLonAlt(in patch, relPos, ut, req.CaptureUT, altitude);
-                return EvaluateExactVesselAxes(req, airVel, speed, relPos, angleOfAttack, latLonAlt, ut);
+                Vector3d fExact = EvaluateExactVesselAxes(req, airVel, speed, relPos, angleOfAttack, latLonAlt, ut);
+                if (Math.Abs(liftCosScale - 1.0) <= 1e-4)
+                    return fExact;
+
+                Vector3d vd = airVel / speed;
+                double fDrag = Vector3d.Dot(fExact, vd);
+                Vector3d sd = Vector3d.Cross(vd, relPos);
+                double sdSq = sd.sqrMagnitude;
+                if (sdSq < 1e-12) return vd * fDrag;
+                sd /= Math.Sqrt(sdSq);
+                Vector3d lu = Vector3d.Cross(sd, vd).normalized;
+                double fLift = Vector3d.Dot(fExact, lu);
+                return vd * fDrag + lu * (fLift * liftCosScale);
             }
 
             if (_cacheSnapshotVersion != req.FarSnapshotVersion || _cacheBodyIndex != patch.BodyIndex)
@@ -248,7 +263,7 @@ namespace VectorTrajectories.Aero
 
             double qScale = density * speedSq;
             double fDragAxis = packed.x * qScale; // component along airVelDir
-            double fLiftAxis = packed.y * qScale; // component along liftUp in (airVel, relPos) plane
+            double fLiftAxis = packed.y * qScale * liftCosScale; // vertical lift modulated by cos(effectiveBank)
 
             Vector3d velDir = airVel / speed;
             Vector3d side = Vector3d.Cross(velDir, relPos);

@@ -53,6 +53,13 @@ namespace VectorTrajectories.Core
         private float _nextLegacyGuardTime;
         private int _legacyGuardChecksRemaining;
 
+        // Live Bank-Angle / Roll Reversal FNPEG-lite config (set by VectorHUD or external mods; dirty-checked)
+        private bool _bankEnabled;
+        private double _bankMaxDeg = 80.0;
+        private double _bankFixedDeg = 45.0;
+        private bool _bankInvertLift;
+        private double _bankCutoffMach = 2.0;
+
         private void Awake()
         {
             Instance = this;
@@ -143,7 +150,7 @@ namespace VectorTrajectories.Core
             _mapOverlay?.Bind(pub, TargetProfile, _cfg, v);
             _flightOverlay?.Bind(pub, TargetProfile, _cfg, v);
 
-            bool shouldSolve = _cfg.DisplayTrajectories || TargetProfile.HasTarget;
+            bool shouldSolve = _cfg.DisplayTrajectories || TargetProfile.HasTarget || _bankEnabled;
             if (!shouldSolve || v.LandedOrSplashed || v.isEVA || v.Parts == null || v.Parts.Count == 0)
             {
                 if (v.LandedOrSplashed || v.isEVA)
@@ -211,6 +218,47 @@ namespace VectorTrajectories.Core
         }
 
         public void MarkSolveDirty() => _dirty = true;
+
+        public void SetBankGuidanceConfig(bool enabled, double maxBankDeg, double fixedBankDeg, bool invertLift, double terminalCutoffMach)
+        {
+            double clampedMax = Math.Max(0.0, Math.Min(180.0, maxBankDeg));
+            double clampedFix = Math.Max(0.0, Math.Min(clampedMax, fixedBankDeg));
+            double clampedMach = Math.Max(0.0, Math.Min(10.0, terminalCutoffMach));
+
+            if (_bankEnabled == enabled &&
+                Math.Abs(_bankMaxDeg - clampedMax) < 0.05 &&
+                Math.Abs(_bankFixedDeg - clampedFix) < 0.05 &&
+                _bankInvertLift == invertLift &&
+                Math.Abs(_bankCutoffMach - clampedMach) < 0.02)
+                return;
+
+            _bankEnabled = enabled;
+            _bankMaxDeg = clampedMax;
+            _bankFixedDeg = clampedFix;
+            _bankInvertLift = invertLift;
+            _bankCutoffMach = clampedMach;
+            _dirty = true;
+        }
+
+        public bool FillBankTelemetry(
+            out bool hasSolvedBank,
+            out double solvedBankDeg,
+            out double downrangeErrMeters,
+            out double crossrangeErrMeters)
+        {
+            TrajectoryBuffer buf = _solver != null ? _solver.Published : null;
+            if (buf == null)
+            {
+                hasSolvedBank = false;
+                solvedBankDeg = downrangeErrMeters = crossrangeErrMeters = 0.0;
+                return false;
+            }
+            hasSolvedBank = buf.HasSolvedBank;
+            solvedBankDeg = buf.SolvedBankDeg;
+            downrangeErrMeters = buf.DownrangeErrMeters;
+            crossrangeErrMeters = buf.CrossrangeErrMeters;
+            return true;
+        }
 
         public void ForceRecalculateAero()
         {
@@ -293,6 +341,17 @@ namespace VectorTrajectories.Core
             _scratchReq.FarOffMainThread = _farSnapOffThread;
             _scratchReq.StockData = _stockData;
             DescentProfile.CopyToRequest(_scratchReq);
+
+            bool hasTgt = TargetProfile != null && TargetProfile.HasTarget && TargetProfile.Body != null && TargetProfile.LocalPos.HasValue;
+            _scratchReq.HasTargetOnBody = hasTgt;
+            _scratchReq.TargetBodyIndex = hasTgt ? TargetProfile.Body.flightGlobalsIndex : -1;
+            _scratchReq.TargetBodyLocalPos = hasTgt ? TargetProfile.LocalPos.Value : Vector3d.zero;
+            _scratchReq.BankGuidanceEnabled = _bankEnabled;
+            _scratchReq.SolveOptimalBank = _bankEnabled && hasTgt && TargetProfile.Body == body;
+            _scratchReq.MaxBankRad = _bankMaxDeg * (Math.PI / 180.0);
+            _scratchReq.FixedBankCos = Math.Cos(_bankFixedDeg * (Math.PI / 180.0));
+            _scratchReq.InvertLift = _bankInvertLift;
+            _scratchReq.TerminalCutoffMach = _bankCutoffMach;
 
             BuildPatchSeeds(v, ut, _scratchReq);
             _solver.SubmitRequest(_scratchReq);

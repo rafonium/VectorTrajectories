@@ -119,6 +119,12 @@ namespace VectorTrajectories.Core
         public string AeroModelName = "Stock";
         public bool IsFarBurst;
 
+        // Bank-angle / FNPEG-lite reentry guidance outputs (0 B GC)
+        public bool HasSolvedBank;
+        public double SolvedBankDeg;
+        public double DownrangeErrMeters;
+        public double CrossrangeErrMeters;
+
         public void Reset()
         {
             PointCount = 0;
@@ -142,6 +148,10 @@ namespace VectorTrajectories.Core
             ImpactHorizSpeed = 0.0;
             MaxGForce = 0f;
             SolveMs = 0.0;
+            HasSolvedBank = false;
+            SolvedBankDeg = 0.0;
+            DownrangeErrMeters = 0.0;
+            CrossrangeErrMeters = 0.0;
         }
     }
 
@@ -179,6 +189,17 @@ namespace VectorTrajectories.Core
 
         // Stock fallback snapshot
         public StockAeroData StockData;
+
+        // Bank-angle / Roll Reversal FNPEG-lite configuration (0 B GC)
+        public bool BankGuidanceEnabled;
+        public bool SolveOptimalBank;
+        public double MaxBankRad;
+        public double FixedBankCos = 1.0;
+        public bool InvertLift;
+        public double TerminalCutoffMach = 2.0;
+        public bool HasTargetOnBody;
+        public int TargetBodyIndex = -1;
+        public Vector3d TargetBodyLocalPos;
     }
 
     public struct DescentBandSnapshot

@@ -38,6 +38,9 @@ namespace VectorTrajectories.Solver
         private double _lastRawImpLon;
         private double _lastRefGroundR;
 
+        // Worker-thread warm start for 1D FNPEG-lite bank-angle convergence (0 locks, 0 GC)
+        private double _lastSolvedCosBank = 0.5;
+
         public TrajectoryBuffer Published => _published;
         public bool HasNewResult => _hasNewResult;
 
@@ -218,7 +221,7 @@ namespace VectorTrajectories.Solver
                     return;
                 }
 
-                // 3. Atmospheric entry: Adaptive RK4 integration!
+                // 3. Atmospheric entry: Optional FNPEG-lite bank solve + Adaptive RK4 integration!
                 outBuf.HasAtmoEntry = true;
                 outBuf.AtmoEntryUT = entryUT;
                 if (!startsInside)
@@ -228,12 +231,48 @@ namespace VectorTrajectories.Solver
                     curUT = entryUT;
                 }
 
+                double activeCosBank = 1.0;
+                bool hasTgtThisBody = req.HasTargetOnBody && req.TargetBodyIndex == patch.BodyIndex;
+                QuatD invBodyRot = QuatD.Inverse(patch.BodyRotAtCapture);
+                Vector3d refLocalPos = QuatD.Rotate(invBodyRot, RotateToBodyFixed(in patch, curPos, curUT, req.CaptureUT));
+                Vector3d refAirVel = curVel - Vector3d.Cross(patch.BodyAngularVel, curPos);
+                Vector3d refLocalVel = QuatD.Rotate(invBodyRot, RotateToBodyFixed(in patch, refAirVel, curUT, req.CaptureUT));
+
+                if (req.BankGuidanceEnabled)
+                {
+                    if (req.SolveOptimalBank && hasTgtThisBody)
+                    {
+                        activeCosBank = SolveOptimalCosBank(
+                            req, in patch, curPos, curVel, curUT, patchEndUT, invMass,
+                            invBodyRot, refLocalPos, refLocalVel);
+                    }
+                    else
+                    {
+                        activeCosBank = Math.Max(-1.0, Math.Min(1.0, req.FixedBankCos));
+                    }
+                }
+
                 bool impacted = IntegrateAtmosphereRK4(
-                    req, in patch, curPos, curVel, curUT, patchEndUT, invMass, outBuf,
+                    req, in patch, curPos, curVel, curUT, patchEndUT, invMass, activeCosBank, outBuf,
                     out Vector3d exitPos, out Vector3d exitVel, out double exitUT);
 
+                if (req.BankGuidanceEnabled)
+                {
+                    outBuf.HasSolvedBank = true;
+                    outBuf.SolvedBankDeg = Math.Acos(Math.Max(-1.0, Math.Min(1.0, activeCosBank))) * (180.0 / Math.PI);
+                }
+
                 if (impacted)
+                {
+                    if (hasTgtThisBody)
+                    {
+                        ComputeSphericalDownCross(
+                            patch.BodyRadius, refLocalPos, refLocalVel,
+                            outBuf.ImpactBodyLocalPos, req.TargetBodyLocalPos,
+                            out outBuf.DownrangeErrMeters, out outBuf.CrossrangeErrMeters);
+                    }
                     return;
+                }
 
                 // Vessel skipped / aerobraked back out of atmosphere -> propagate post-aerobrake orbit!
                 KeplerMath.Elements postKep = KeplerMath.ComputeElements(exitPos, exitVel, exitUT, patch.GravParam);
@@ -248,6 +287,258 @@ namespace VectorTrajectories.Solver
             }
         }
 
+        /// <summary>
+        /// Ultra-fast warm-started 1D FNPEG-lite solver on the background thread (max 4 lightweight
+        /// scalar RK4 trials, typically 1-2 in steady state, 0 B GC, 0.000 ms main-thread cost).
+        /// Finds cos(phi) in [cos(MaxBank), 1.0] that zeroes downrange error to target.
+        /// </summary>
+        private double SolveOptimalCosBank(
+            SolveRequest req,
+            in OrbitalPatchSeed patch,
+            Vector3d entryPos,
+            Vector3d entryVel,
+            double entryUT,
+            double maxEndUT,
+            double invMass,
+            QuatD invBodyRot,
+            Vector3d refLocalPos,
+            Vector3d refLocalVel)
+        {
+            double maxBank = Math.Max(0.0, Math.Min(Math.PI, req.MaxBankRad));
+            double cMin = Math.Cos(maxBank);
+            double cMax = 1.0;
+            if (cMax - cMin < 1e-4)
+                return cMax;
+
+            double c0 = Math.Max(cMin, Math.Min(cMax, _lastSolvedCosBank));
+            double e0 = EvalDownrangeTrial(req, in patch, entryPos, entryVel, entryUT, maxEndUT, invMass, c0, invBodyRot, refLocalPos, refLocalVel);
+            if (Math.Abs(e0) <= 300.0)
+            {
+                _lastSolvedCosBank = c0;
+                return c0;
+            }
+
+            // Pick trial 2 in the direction expected to reduce |error| (more bank lowers c -> reduces overshoot)
+            double c1;
+            if (e0 > 0.0)
+                c1 = (c0 - cMin <= 0.18) ? cMin : Math.Max(cMin, c0 - 0.35);
+            else
+                c1 = (cMax - c0 <= 0.18) ? cMax : Math.Min(cMax, c0 + 0.35);
+
+            // Already pinned on the exact saturation bound -> 1 trial total!
+            if (Math.Abs(c1 - c0) < 1e-4)
+            {
+                _lastSolvedCosBank = c0;
+                return c0;
+            }
+
+            double e1 = EvalDownrangeTrial(req, in patch, entryPos, entryVel, entryUT, maxEndUT, invMass, c1, invBodyRot, refLocalPos, refLocalVel);
+            if (Math.Abs(e1) <= 300.0)
+            {
+                _lastSolvedCosBank = c1;
+                return c1;
+            }
+
+            double bestC = Math.Abs(e1) < Math.Abs(e0) ? c1 : c0;
+            double bestAbsE = Math.Min(Math.Abs(e0), Math.Abs(e1));
+
+            double loC, loE, hiC, hiE;
+            if (e0 * e1 <= 0.0)
+            {
+                if (c0 < c1) { loC = c0; loE = e0; hiC = c1; hiE = e1; }
+                else { loC = c1; loE = e1; hiC = c0; hiE = e0; }
+            }
+            else
+            {
+                // Not yet bracketed: test the appropriate extreme boundary as trial 3
+                double boundC;
+                bool improvedTowardC1 = Math.Abs(e1) < Math.Abs(e0);
+                if (improvedTowardC1)
+                    boundC = (c1 < c0) ? cMin : cMax;
+                else
+                    boundC = (c1 < c0) ? cMax : cMin;
+
+                if (Math.Abs(boundC - c0) < 1e-4 || Math.Abs(boundC - c1) < 1e-4)
+                {
+                    _lastSolvedCosBank = bestC;
+                    return bestC;
+                }
+
+                double eB = EvalDownrangeTrial(req, in patch, entryPos, entryVel, entryUT, maxEndUT, invMass, boundC, invBodyRot, refLocalPos, refLocalVel);
+                if (Math.Abs(eB) < bestAbsE)
+                {
+                    bestAbsE = Math.Abs(eB);
+                    bestC = boundC;
+                }
+                if (bestAbsE <= 300.0 || eB * e1 > 0.0)
+                {
+                    // Either converged or saturated against [cMin..cMax]
+                    _lastSolvedCosBank = bestC;
+                    return bestC;
+                }
+
+                if (boundC < c1) { loC = boundC; loE = eB; hiC = c1; hiE = e1; }
+                else { loC = c1; loE = e1; hiC = boundC; hiE = eB; }
+            }
+
+            // Up to 2 safeguarded secant refinements inside the bracket [loC, hiC] (max 4 trials total!)
+            for (int iter = 0; iter < 2; iter++)
+            {
+                double span = hiC - loC;
+                if (span < 0.008) break;
+
+                double denom = hiE - loE;
+                double frac = Math.Abs(denom) > 1e-3 ? (-loE / denom) : 0.5;
+                if (double.IsNaN(frac) || frac < 0.18 || frac > 0.82)
+                    frac = 0.5;
+
+                double midC = loC + span * frac;
+                double midE = EvalDownrangeTrial(req, in patch, entryPos, entryVel, entryUT, maxEndUT, invMass, midC, invBodyRot, refLocalPos, refLocalVel);
+
+                if (Math.Abs(midE) < bestAbsE)
+                {
+                    bestAbsE = Math.Abs(midE);
+                    bestC = midC;
+                }
+                if (bestAbsE <= 300.0) break;
+
+                if (loE * midE <= 0.0) { hiC = midC; hiE = midE; }
+                else { loC = midC; loE = midE; }
+            }
+
+            _lastSolvedCosBank = bestC;
+            return bestC;
+        }
+
+        /// <summary>
+        /// Zero-allocation, no-recording scalar RK4 trial for FNPEG-lite downrange evaluation.
+        /// Skips all trajectory point/terrain-tail storage for maximum worker-thread speed.
+        /// </summary>
+        private double EvalDownrangeTrial(
+            SolveRequest req,
+            in OrbitalPatchSeed patch,
+            Vector3d pos,
+            Vector3d vel,
+            double ut,
+            double maxEndUT,
+            double invMass,
+            double cosBank,
+            QuatD invBodyRot,
+            Vector3d refLocalPos,
+            Vector3d refLocalVel)
+        {
+            double baseDt = Math.Max(1.8, Math.Min(3.0, req.IntegrationStepSize * 1.4));
+            double simEndUT = Math.Min(maxEndUT, ut + 4200.0);
+            int steps = 0;
+            const int maxSteps = 1800;
+
+            while (steps < maxSteps && ut < simEndUT)
+            {
+                steps++;
+                double alt = pos.magnitude - patch.BodyRadius;
+                if (alt <= 0.0)
+                {
+                    Vector3d impLocal = QuatD.Rotate(invBodyRot, RotateToBodyFixed(in patch, pos, ut, req.CaptureUT));
+                    ComputeSphericalDownCross(patch.BodyRadius, refLocalPos, refLocalVel, impLocal, req.TargetBodyLocalPos, out double dr, out _);
+                    return dr;
+                }
+                if (steps > 2 && alt >= patch.AtmoDepth)
+                {
+                    // Skipped back out of atmosphere -> large positive overshoot so solver banks deeper
+                    return 2e6;
+                }
+
+                double dt = alt < patch.AtmoDepth * 0.2 ? Math.Min(baseDt, 1.2) : baseDt;
+
+                Vector3d a1 = ComputeAccel(req, in patch, pos, vel, ut, invMass, cosBank, out _);
+                Vector3d p2 = pos + vel * (0.5 * dt);
+                Vector3d v2 = vel + a1 * (0.5 * dt);
+                Vector3d a2 = ComputeAccel(req, in patch, p2, v2, ut + 0.5 * dt, invMass, cosBank, out _);
+
+                Vector3d p3 = pos + v2 * (0.5 * dt);
+                Vector3d v3 = vel + a2 * (0.5 * dt);
+                Vector3d a3 = ComputeAccel(req, in patch, p3, v3, ut + 0.5 * dt, invMass, cosBank, out _);
+
+                Vector3d p4 = pos + v3 * dt;
+                Vector3d v4 = vel + a3 * dt;
+                Vector3d a4 = ComputeAccel(req, in patch, p4, v4, ut + dt, invMass, cosBank, out _);
+
+                Vector3d nextPos = pos + (vel + 2.0 * v2 + 2.0 * v3 + v4) * (dt / 6.0);
+                Vector3d nextVel = vel + (a1 + 2.0 * a2 + 2.0 * a3 + a4) * (dt / 6.0);
+                double nextUT = ut + dt;
+                double nextAlt = nextPos.magnitude - patch.BodyRadius;
+
+                if (nextAlt <= 0.0)
+                {
+                    double frac = Math.Max(0.0, Math.Min(1.0, alt / Math.Max(1e-6, alt - nextAlt)));
+                    Vector3d impPos = pos + (nextPos - pos) * frac;
+                    double impUT = ut + dt * frac;
+                    Vector3d impLocal = QuatD.Rotate(invBodyRot, RotateToBodyFixed(in patch, impPos, impUT, req.CaptureUT));
+                    ComputeSphericalDownCross(patch.BodyRadius, refLocalPos, refLocalVel, impLocal, req.TargetBodyLocalPos, out double dr, out _);
+                    return dr;
+                }
+
+                pos = nextPos;
+                vel = nextVel;
+                ut = nextUT;
+            }
+
+            return 2e6;
+        }
+
+        public static void ComputeSphericalDownCross(
+            double bodyRadius,
+            Vector3d refLocalPos,
+            Vector3d refLocalVel,
+            Vector3d impLocalPos,
+            Vector3d tgtLocalPos,
+            out double downrangeErrMeters,
+            out double crossrangeErrMeters)
+        {
+            downrangeErrMeters = 0.0;
+            crossrangeErrMeters = 0.0;
+            double rRef = refLocalPos.magnitude;
+            double rImp = impLocalPos.magnitude;
+            double rTgt = tgtLocalPos.magnitude;
+            if (rRef < 1.0 || rImp < 1.0 || rTgt < 1.0) return;
+
+            Vector3d p0 = refLocalPos / rRef;
+            Vector3d pi = impLocalPos / rImp;
+            Vector3d pt = tgtLocalPos / rTgt;
+
+            Vector3d vh = refLocalVel - p0 * Vector3d.Dot(p0, refLocalVel);
+            bool hasVel = vh.sqrMagnitude > 1.0;
+
+            Vector3d fRaw = pt - p0 * Vector3d.Dot(p0, pt);
+            double fSq = fRaw.sqrMagnitude;
+            Vector3d fwd;
+            if (fSq > 1e-10)
+            {
+                fwd = fRaw / Math.Sqrt(fSq);
+                // If vessel already flew past target, orient forward along actual velocity so overshoot stays positive!
+                if (hasVel && Vector3d.Dot(fwd, vh) < 0.0)
+                    fwd = vh.normalized;
+            }
+            else if (hasVel)
+            {
+                fwd = vh.normalized;
+            }
+            else return;
+
+            // Unity left-handed: Cross(forward, up) = LEFT of track
+            Vector3d left = Vector3d.Cross(fwd, p0);
+            double lSq = left.sqrMagnitude;
+            if (lSq < 1e-10) return;
+            left /= Math.Sqrt(lSq);
+
+            double thetaImp = Math.Atan2(Vector3d.Dot(pi, fwd), Vector3d.Dot(pi, p0));
+            double thetaTgt = Math.Atan2(Vector3d.Dot(pt, fwd), Vector3d.Dot(pt, p0));
+            downrangeErrMeters = bodyRadius * (thetaImp - thetaTgt);
+
+            double sinCross = Math.Max(-1.0, Math.Min(1.0, Vector3d.Dot(pi, left)));
+            crossrangeErrMeters = bodyRadius * Math.Asin(sinCross);
+        }
+
         private bool IntegrateAtmosphereRK4(
             SolveRequest req,
             in OrbitalPatchSeed patch,
@@ -256,6 +547,7 @@ namespace VectorTrajectories.Solver
             double ut,
             double maxEndUT,
             double invMass,
+            double cosBank,
             TrajectoryBuffer outBuf,
             out Vector3d exitPos,
             out Vector3d exitVel,
@@ -305,18 +597,18 @@ namespace VectorTrajectories.Solver
                 else if (alt < patch.AtmoDepth * 0.25)
                     dt = Math.Min(baseDt, Math.Max(0.5, baseDt * 0.65));
 
-                Vector3d a1 = ComputeAccel(req, in patch, pos, vel, ut, invMass, out float g1);
+                Vector3d a1 = ComputeAccel(req, in patch, pos, vel, ut, invMass, cosBank, out float g1);
                 Vector3d p2 = pos + vel * (0.5 * dt);
                 Vector3d v2 = vel + a1 * (0.5 * dt);
-                Vector3d a2 = ComputeAccel(req, in patch, p2, v2, ut + 0.5 * dt, invMass, out _);
+                Vector3d a2 = ComputeAccel(req, in patch, p2, v2, ut + 0.5 * dt, invMass, cosBank, out _);
 
                 Vector3d p3 = pos + v2 * (0.5 * dt);
                 Vector3d v3 = vel + a2 * (0.5 * dt);
-                Vector3d a3 = ComputeAccel(req, in patch, p3, v3, ut + 0.5 * dt, invMass, out _);
+                Vector3d a3 = ComputeAccel(req, in patch, p3, v3, ut + 0.5 * dt, invMass, cosBank, out _);
 
                 Vector3d p4 = pos + v3 * dt;
                 Vector3d v4 = vel + a3 * dt;
-                Vector3d a4 = ComputeAccel(req, in patch, p4, v4, ut + dt, invMass, out _);
+                Vector3d a4 = ComputeAccel(req, in patch, p4, v4, ut + dt, invMass, cosBank, out _);
 
                 Vector3d nextPos = pos + (vel + 2.0 * v2 + 2.0 * v3 + v4) * (dt / 6.0);
                 Vector3d nextVel = vel + (a1 + 2.0 * a2 + 2.0 * a3 + a4) * (dt / 6.0);
@@ -373,6 +665,7 @@ namespace VectorTrajectories.Solver
             Vector3d orbVel,
             double ut,
             double invMass,
+            double cosBank,
             out float aeroG)
         {
             double rSq = relPos.sqrMagnitude;
@@ -392,14 +685,37 @@ namespace VectorTrajectories.Solver
                 alt, patch.AtmoDepth, relPos, airVel,
                 in req.Entry, in req.High, in req.Low, in req.Final);
 
+            // Fade effective bank toward wings-level below terminal cutoff Mach (matches real TAEM handoff!)
+            double effCos = cosBank;
+            if (req.BankGuidanceEnabled)
+            {
+                if (req.TerminalCutoffMach > 0.1 && req.StockData != null)
+                {
+                    double sos = req.StockData.SampleSpeedOfSound(alt);
+                    double mach = Math.Sqrt(airVel.sqrMagnitude) / Math.Max(50.0, sos);
+                    if (mach < req.TerminalCutoffMach)
+                    {
+                        double lowM = req.TerminalCutoffMach * 0.65;
+                        if (mach <= lowM) effCos = 1.0;
+                        else
+                        {
+                            double tFade = (mach - lowM) / Math.Max(0.05, req.TerminalCutoffMach - lowM);
+                            effCos = 1.0 + (cosBank - 1.0) * tFade;
+                        }
+                    }
+                }
+                if (req.InvertLift)
+                    effCos = -effCos;
+            }
+
             Vector3d aeroForce;
             if (req.UseFar && req.FarOffMainThread && req.FarSnapshot != null)
             {
-                aeroForce = _far.EvaluateForceWorker(req, in patch, relPos, airVel, alt, aoa, ut, req.StockData);
+                aeroForce = _far.EvaluateForceWorker(req, in patch, relPos, airVel, alt, aoa, ut, req.StockData, effCos);
             }
             else
             {
-                aeroForce = StockAeroProvider.EvaluateForceWorker(req.StockData, relPos, airVel, alt, aoa);
+                aeroForce = StockAeroProvider.EvaluateForceWorker(req.StockData, relPos, airVel, alt, aoa, effCos);
             }
 
             Vector3d aeroAcc = aeroForce * invMass;
@@ -712,6 +1028,15 @@ namespace VectorTrajectories.Solver
             dst.UseFar = src.UseFar;
             dst.FarOffMainThread = src.FarOffMainThread;
             dst.StockData = src.StockData;
+            dst.BankGuidanceEnabled = src.BankGuidanceEnabled;
+            dst.SolveOptimalBank = src.SolveOptimalBank;
+            dst.MaxBankRad = src.MaxBankRad;
+            dst.FixedBankCos = src.FixedBankCos;
+            dst.InvertLift = src.InvertLift;
+            dst.TerminalCutoffMach = src.TerminalCutoffMach;
+            dst.HasTargetOnBody = src.HasTargetOnBody;
+            dst.TargetBodyIndex = src.TargetBodyIndex;
+            dst.TargetBodyLocalPos = src.TargetBodyLocalPos;
         }
     }
 }

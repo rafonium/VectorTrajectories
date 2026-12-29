@@ -126,6 +126,25 @@ namespace VectorTrajectories
             return false;
         }
 
+        public static void SetBankGuidanceConfig(bool enabled, double maxBankDeg, double fixedBankDeg, bool invertLift, double terminalCutoffMach)
+        {
+            VectorTrajectoriesController.Instance?.SetBankGuidanceConfig(enabled, maxBankDeg, fixedBankDeg, invertLift, terminalCutoffMach);
+        }
+
+        public static bool TryGetBankTelemetry(
+            out bool hasSolvedBank,
+            out double solvedBankDeg,
+            out double downrangeErrMeters,
+            out double crossrangeErrMeters)
+        {
+            var ctrl = VectorTrajectoriesController.Instance;
+            if (ctrl != null && ctrl.IsEngineActive)
+                return ctrl.FillBankTelemetry(out hasSolvedBank, out solvedBankDeg, out downrangeErrMeters, out crossrangeErrMeters);
+            hasSolvedBank = false;
+            solvedBankDeg = downrangeErrMeters = crossrangeErrMeters = 0.0;
+            return false;
+        }
+
         public static bool GetDescentBand(int index, out double displayDeg, out bool horizon, out bool retrograde)
         {
             var ctrl = VectorTrajectoriesController.Instance;

@@ -165,8 +165,10 @@ namespace VectorTrajectories.Aero
 
         /// <summary>
         /// Worker-thread stock aerodynamic force evaluation (kN in world frame).
+        /// Optional liftCosScale modulates vertical lift by cos(effectiveBank) at zero extra CPU cost.
         /// </summary>
-        public static Vector3d EvaluateForceWorker(StockAeroData data, Vector3d relPos, Vector3d airVel, double altitude, double aoa)
+        public static Vector3d EvaluateForceWorker(
+            StockAeroData data, Vector3d relPos, Vector3d airVel, double altitude, double aoa, double liftCosScale = 1.0)
         {
             if (data == null || altitude >= data.AtmoDepth) return Vector3d.zero;
             double rho = data.SampleDensity(altitude);
@@ -200,8 +202,8 @@ namespace VectorTrajectories.Aero
             Vector3d velDir = airVel / speed;
             Vector3d dragForce = -velDir * (qKpa * cdA);
 
-            // Body + wing lift proportional to sin(2*aoa)
-            double liftCoeff = data.LiftArea * Math.Sin(2.0 * aoa) * 0.5 + data.DragAreaBroadside * 0.12 * Math.Sin(2.0 * aoa);
+            // Body + wing lift proportional to sin(2*aoa), modulated by cos(effectiveBank)
+            double liftCoeff = (data.LiftArea * Math.Sin(2.0 * aoa) * 0.5 + data.DragAreaBroadside * 0.12 * Math.Sin(2.0 * aoa)) * liftCosScale;
             if (Math.Abs(liftCoeff) > 1e-5)
             {
                 Vector3d side = Vector3d.Cross(velDir, relPos);
