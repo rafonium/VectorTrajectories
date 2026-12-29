@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using UnityEngine;
 using VectorTrajectories.Core;
 
@@ -10,6 +11,36 @@ namespace VectorTrajectories.Aero
     /// </summary>
     public static class StockAeroProvider
     {
+        private static bool _flapResolved;
+        private static Type _tStarshipFlap;
+        private static FieldInfo _fFlapArea, _fActiveArea, _fDragMult, _fSkyTrim, _fAeroStrength;
+        private static MethodInfo _mGetLiveScale;
+
+        private static void EnsureFlapReflection()
+        {
+            if (_flapResolved) return;
+            _flapResolved = true;
+            try
+            {
+                foreach (var la in AssemblyLoader.loadedAssemblies)
+                {
+                    if (la.assembly == null) continue;
+                    Type t = la.assembly.GetType("StarshipFlaps.ModuleStarshipFlap");
+                    if (t != null) { _tStarshipFlap = t; break; }
+                }
+                if (_tStarshipFlap == null) return;
+                const BindingFlags pub = BindingFlags.Public | BindingFlags.Instance;
+                const BindingFlags priv = BindingFlags.NonPublic | BindingFlags.Instance;
+                _fFlapArea = _tStarshipFlap.GetField("flapArea", pub);
+                _fActiveArea = _tStarshipFlap.GetField("_activeFlapArea", priv);
+                _fDragMult = _tStarshipFlap.GetField("dragMultiplier", pub);
+                _fSkyTrim = _tStarshipFlap.GetField("skydiverTrim", pub);
+                _fAeroStrength = _tStarshipFlap.GetField("aeroStrength", pub);
+                _mGetLiveScale = _tStarshipFlap.GetMethod("GetLiveLinearScale", priv);
+            }
+            catch { _tStarshipFlap = null; }
+        }
+
         public static StockAeroData Capture(Vessel vessel, CelestialBody body)
         {
             var data = new StockAeroData
@@ -46,10 +77,47 @@ namespace VectorTrajectories.Aero
             Vector3 noseW = vRef != null ? vRef.up : vessel.transform.up;
             Vector3 dorsalW = vRef != null ? -vRef.forward : -vessel.transform.forward;
 
+            EnsureFlapReflection();
+            double flapBroadsideCdA = 0.0;
+            double flapLiftA = 0.0;
+
             for (int i = 0; i < vessel.Parts.Count; i++)
             {
                 Part p = vessel.Parts[i];
-                if (p == null || p.ShieldedFromAirstream || p.DragCubes == null || p.DragCubes.None) continue;
+                if (p == null || p.ShieldedFromAirstream) continue;
+
+                // Soft-optional ModuleStarshipFlap area capture (dragModelType=none so DragCubes skips them!)
+                if (_tStarshipFlap != null && p.Modules != null)
+                {
+                    bool handledFlap = false;
+                    for (int j = 0; j < p.Modules.Count; j++)
+                    {
+                        PartModule pm = p.Modules[j];
+                        if (pm != null && _tStarshipFlap.IsInstanceOfType(pm))
+                        {
+                            try
+                            {
+                                float scale = _mGetLiveScale != null ? (float)_mGetLiveScale.Invoke(pm, null) : 1f;
+                                if (scale <= 1e-4f) scale = 1f;
+                                float area = _fActiveArea != null ? (float)_fActiveArea.GetValue(pm) : 0f;
+                                if (area <= 1e-4f && _fFlapArea != null) area = (float)_fFlapArea.GetValue(pm);
+                                float dMult = _fDragMult != null ? (float)_fDragMult.GetValue(pm) : 1.15f;
+                                float str = _fAeroStrength != null ? Mathf.Clamp((float)_fAeroStrength.GetValue(pm), 0.25f, 3.0f) : 1.0f;
+                                float trimDeg = _fSkyTrim != null ? Mathf.Clamp((float)_fSkyTrim.GetValue(pm), 0f, 88f) : 40f;
+                                double cosTrim = Math.Cos(trimDeg * Math.PI / 180.0);
+                                double effA = area * scale * scale * dMult * str * (cosTrim * cosTrim);
+                                flapBroadsideCdA += effA * 1.45;
+                                flapLiftA += effA * 0.55;
+                            }
+                            catch { }
+                            handledFlap = true;
+                            break;
+                        }
+                    }
+                    if (handledFlap) continue;
+                }
+
+                if (p.DragCubes == null || p.DragCubes.None) continue;
 
                 Transform pt = p.transform;
                 Vector3 pNose = pt.InverseTransformDirection(noseW);
@@ -70,10 +138,10 @@ namespace VectorTrajectories.Aero
             double globalMult = PhysicsGlobals.DragMultiplier * PhysicsGlobals.DragCubeMultiplier;
             if (globalMult <= 0.0001) globalMult = 0.8;
 
-            data.DragAreaPrograde = Math.Max(0.05, cdAPro * globalMult);
-            data.DragAreaRetrograde = Math.Max(0.05, cdARet * globalMult);
-            data.DragAreaBroadside = Math.Max(0.05, cdABroad * globalMult);
-            data.LiftArea = liftA;
+            data.DragAreaPrograde = Math.Max(0.05, cdAPro * globalMult + flapBroadsideCdA * 0.03);
+            data.DragAreaRetrograde = Math.Max(0.05, cdARet * globalMult + flapBroadsideCdA * 0.03);
+            data.DragAreaBroadside = Math.Max(0.05, cdABroad * globalMult + flapBroadsideCdA);
+            data.LiftArea = liftA + flapLiftA;
             return data;
         }
 
