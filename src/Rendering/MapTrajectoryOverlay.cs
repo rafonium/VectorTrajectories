@@ -26,12 +26,19 @@ namespace VectorTrajectories.Rendering
         private readonly List<int> _tris = new List<int>(6144);
 
         private TrajectoryBuffer _buf;
+        private DeorbitPlanResult _plan;
+        private TerminalOverlayData _termOverlay;
+        private bool _showFootprint = true;
         private TargetProfileState _target;
         private TrajectoriesSettings _cfg;
         private Vessel _vessel;
 
         // Dirty-check state -> 0.00 ms/frame when camera & trajectory are steady!
         private int _lastSeq = -1;
+        private int _lastPlanId = -1;
+        private int _lastTermRev = -1;
+        private bool _lastTermActive;
+        private bool _lastShowFootprint = true;
         private int _lastPointCount = -1;
         private int _lastBodyIdx = -1;
         private bool _lastBodyFixed;
@@ -51,9 +58,13 @@ namespace VectorTrajectories.Rendering
         private Vector3 _camUp;
         private float _pixelScale;
 
-        public void Bind(TrajectoryBuffer buf, TargetProfileState target, TrajectoriesSettings cfg, Vessel vessel)
+        public void Bind(TrajectoryBuffer buf, TargetProfileState target, TrajectoriesSettings cfg, Vessel vessel,
+            DeorbitPlanResult plan = null, bool showFootprint = true, in TerminalOverlayData termOverlay = default)
         {
             _buf = buf;
+            _plan = plan;
+            _termOverlay = termOverlay;
+            _showFootprint = showFootprint;
             _target = target;
             _cfg = cfg;
             _vessel = vessel;
@@ -89,8 +100,14 @@ namespace VectorTrajectories.Rendering
         {
             if (_renderer == null || _mesh == null) return;
 
-            bool show = MapView.MapIsEnabled && _cfg != null && _cfg.DisplayTrajectories &&
-                        _vessel != null && _buf != null && _buf.PointCount >= 2;
+            bool hasPlanOverlay = _showFootprint && _plan != null && _plan.Valid && _vessel != null &&
+                                  _vessel.mainBody != null && _plan.BodyIndex == _vessel.mainBody.flightGlobalsIndex &&
+                                  (_plan.FootprintCount >= 3 || _plan.PreviewPointCount >= 2);
+            bool hasTermOverlay = _termOverlay.Active && _vessel != null && _vessel.mainBody != null &&
+                                  _termOverlay.BodyIndex == _vessel.mainBody.flightGlobalsIndex &&
+                                  _termOverlay.HacRadiusMeters > 100.0;
+            bool show = MapView.MapIsEnabled && _cfg != null && (_cfg.DisplayTrajectories || hasPlanOverlay || hasTermOverlay) &&
+                        _vessel != null && ((_buf != null && _buf.PointCount >= 2) || hasPlanOverlay || hasTermOverlay);
             if (!show)
             {
                 if (_renderer.enabled) _renderer.enabled = false;
@@ -100,7 +117,7 @@ namespace VectorTrajectories.Rendering
 
             Camera cam = PlanetariumCamera.Camera;
             CelestialBody body = _vessel.mainBody;
-            if (cam == null || body == null || _buf.BodyIndex != body.flightGlobalsIndex)
+            if (cam == null || body == null || ((_buf == null || _buf.BodyIndex != body.flightGlobalsIndex) && !hasPlanOverlay && !hasTermOverlay))
             {
                 if (_renderer.enabled) _renderer.enabled = false;
                 _lastSeq = -1;
@@ -126,9 +143,16 @@ namespace VectorTrajectories.Rendering
             Vector3d tgtLoc = hasTgt && _target.LocalPos.HasValue ? _target.LocalPos.Value : Vector3d.zero;
             float now = Time.unscaledTime;
 
+            int planId = (_plan != null && _plan.Valid) ? _plan.RequestId : -1;
+            int bufSeq = _buf != null ? _buf.SolveSeq : -1;
+            int bufCnt = _buf != null ? _buf.PointCount : 0;
             bool dirty = !_renderer.enabled
-                || _buf.SolveSeq != _lastSeq
-                || _buf.PointCount != _lastPointCount
+                || bufSeq != _lastSeq
+                || planId != _lastPlanId
+                || _termOverlay.Revision != _lastTermRev
+                || hasTermOverlay != _lastTermActive
+                || _showFootprint != _lastShowFootprint
+                || bufCnt != _lastPointCount
                 || body.flightGlobalsIndex != _lastBodyIdx
                 || _cfg.BodyFixedMode != _lastBodyFixed
                 || _cfg.DisplayComplete != _lastComplete
@@ -139,12 +163,16 @@ namespace VectorTrajectories.Rendering
                 || (cFwd - _lastCamFwd).sqrMagnitude > 1e-6f
                 || Mathf.Abs(fov - _lastCamFov) > 0.01f
                 || sh != _lastScreenH
-                || (_cfg.BodyFixedMode && now - _lastRebuildTime >= 0.06f);
+                || ((_cfg.BodyFixedMode || hasPlanOverlay || hasTermOverlay) && now - _lastRebuildTime >= 0.06f);
 
             if (!dirty) return;
 
-            _lastSeq = _buf.SolveSeq;
-            _lastPointCount = _buf.PointCount;
+            _lastSeq = bufSeq;
+            _lastPlanId = planId;
+            _lastTermRev = _termOverlay.Revision;
+            _lastTermActive = hasTermOverlay;
+            _lastShowFootprint = _showFootprint;
+            _lastPointCount = bufCnt;
             _lastBodyIdx = body.flightGlobalsIndex;
             _lastBodyFixed = _cfg.BodyFixedMode;
             _lastComplete = _cfg.DisplayComplete;
@@ -176,75 +204,170 @@ namespace VectorTrajectories.Rendering
             double now = Planetarium.GetUniversalTime();
             Vector3d bodyPos = body.position;
             bool bodyFixed = _cfg.BodyFixedMode;
+            bool showTraj = _cfg.DisplayTrajectories && _buf != null && _buf.BodyIndex == body.flightGlobalsIndex;
             bool showVac = bodyFixed || _cfg.DisplayComplete;
+            double maxAtmoDrawR = body.Radius + Math.Max(body.atmosphereDepth * 3.0, body.Radius * 0.5);
 
             // Keep body-fixed curve synchronized with continuous planet rotation between background solves
-            double dtSinceCap = now - _buf.CaptureUT;
             double omegaMag = body.angularVelocity.magnitude;
+            Vector3d omegaAxis = omegaMag > 1e-12 ? (body.angularVelocity / omegaMag) : Vector3d.down;
+            double dtSinceCap = _buf != null ? (now - _buf.CaptureUT) : 0.0;
             QuatD rotDelta = omegaMag > 1e-12
-                ? QuatD.AngleAxis(dtSinceCap * omegaMag, body.angularVelocity / omegaMag)
+                ? QuatD.AngleAxis(dtSinceCap * omegaMag, omegaAxis)
                 : new QuatD(0, 0, 0, 1);
 
-            int count = _buf.PointCount;
-            int runStartVert = -1;
-            Vector3 prevScaled = Vector3.zero;
-            bool hasPrev = false;
-
-            for (int i = 0; i < count; i++)
+            if (showTraj)
             {
-                TrajectorySample s = _buf.Points[i];
-                if (!showVac && !s.IsAtmospheric)
-                {
-                    hasPrev = false;
-                    runStartVert = -1;
-                    continue;
-                }
+                int count = _buf.PointCount;
+                int runStartVert = -1;
+                Vector3 prevScaled = Vector3.zero;
+                bool hasPrev = false;
 
-                Vector3d rel = bodyFixed ? QuatD.Rotate(rotDelta, s.BodyFixedRelPos) : s.InertialRelPos;
-                Vector3 curScaled = (Vector3)ScaledSpace.LocalToScaledSpace(bodyPos + rel);
-                Color32 col = SampleColor32(in s);
-
-                if (!hasPrev)
+                for (int i = 0; i < count; i++)
                 {
-                    Vector3 nextScaled = curScaled;
-                    if (i + 1 < count)
+                    TrajectorySample s = _buf.Points[i];
+                    if (!showVac && !s.IsAtmospheric)
                     {
-                        TrajectorySample sn = _buf.Points[i + 1];
-                        Vector3d relN = bodyFixed ? QuatD.Rotate(rotDelta, sn.BodyFixedRelPos) : sn.InertialRelPos;
-                        nextScaled = (Vector3)ScaledSpace.LocalToScaledSpace(bodyPos + relN);
+                        hasPrev = false;
+                        runStartVert = -1;
+                        continue;
                     }
-                    Vector3 syntheticPrev = curScaled - (nextScaled - curScaled);
-                    runStartVert = _verts.Count;
-                    PushRibbonEdgeScaled(cam, draw3D, syntheticPrev, curScaled, RibbonWidth, col);
+                    if (s.BreakRibbonBefore)
+                    {
+                        hasPrev = false;
+                        runStartVert = -1;
+                    }
+
+                    Vector3d rel = bodyFixed ? QuatD.Rotate(rotDelta, s.BodyFixedRelPos) : s.InertialRelPos;
+                    double relMag = rel.magnitude;
+                    if (double.IsNaN(relMag) || double.IsInfinity(relMag) || (s.IsAtmospheric && relMag > maxAtmoDrawR))
+                    {
+                        hasPrev = false;
+                        runStartVert = -1;
+                        continue;
+                    }
+
+                    Vector3 curScaled = (Vector3)ScaledSpace.LocalToScaledSpace(bodyPos + rel);
+                    Color32 col = SampleColor32(in s);
+
+                    if (!hasPrev)
+                    {
+                        Vector3 nextScaled = curScaled;
+                        if (i + 1 < count)
+                        {
+                            TrajectorySample sn = _buf.Points[i + 1];
+                            Vector3d relN = bodyFixed ? QuatD.Rotate(rotDelta, sn.BodyFixedRelPos) : sn.InertialRelPos;
+                            double rNMag = relN.magnitude;
+                            if (!double.IsNaN(rNMag) && !double.IsInfinity(rNMag) && (!sn.IsAtmospheric || rNMag <= maxAtmoDrawR))
+                                nextScaled = (Vector3)ScaledSpace.LocalToScaledSpace(bodyPos + relN);
+                        }
+                        Vector3 syntheticPrev = curScaled - (nextScaled - curScaled);
+                        runStartVert = _verts.Count;
+                        PushRibbonEdgeScaled(cam, draw3D, syntheticPrev, curScaled, RibbonWidth, col);
+                        prevScaled = curScaled;
+                        hasPrev = true;
+                        continue;
+                    }
+
+                    int vIdx = _verts.Count;
+                    PushRibbonEdgeScaled(cam, draw3D, prevScaled, curScaled, RibbonWidth, col);
+
+                    if (vIdx - runStartVert >= 2)
+                    {
+                        int p0 = vIdx - 2;
+                        int p1 = vIdx - 1;
+                        _tris.Add(p0); _tris.Add(p1); _tris.Add(vIdx + 1);
+                        _tris.Add(p0); _tris.Add(vIdx + 1); _tris.Add(vIdx);
+                    }
                     prevScaled = curScaled;
-                    hasPrev = true;
-                    continue;
                 }
 
-                int vIdx = _verts.Count;
-                PushRibbonEdgeScaled(cam, draw3D, prevScaled, curScaled, RibbonWidth, col);
-
-                if (vIdx - runStartVert >= 2)
+                // Impact crosshair (crisp red X pinned to exact planet surface)
+                if (_buf.HasImpact)
                 {
-                    int p0 = vIdx - 2;
-                    int p1 = vIdx - 1;
-                    _tris.Add(p0); _tris.Add(p1); _tris.Add(vIdx + 1);
-                    _tris.Add(p0); _tris.Add(vIdx + 1); _tris.Add(vIdx);
+                    Vector3d impRel = body.transform.TransformDirection(_buf.ImpactBodyLocalPos);
+                    AddSurfaceCrosshair(cam, draw3D, body, impRel, new Color32(239, 68, 68, 255));
                 }
-                prevScaled = curScaled;
-            }
-
-            // Impact crosshair (crisp red X pinned to exact planet surface)
-            if (_buf.HasImpact)
-            {
-                Vector3d impRel = body.transform.TransformDirection(_buf.ImpactBodyLocalPos);
-                AddSurfaceCrosshair(cam, draw3D, body, impRel, new Color32(239, 68, 68, 255));
             }
 
             // Target crosshair (crisp emerald green X pinned to exact planet surface)
             if (_target != null && _target.HasTarget && _target.Body == body && _target.WorldRelPos.HasValue)
             {
                 AddSurfaceCrosshair(cam, draw3D, body, _target.WorldRelPos.Value, new Color32(34, 197, 94, 255));
+            }
+
+            // NASA Entry Overlays (zero extra GameObjects/draw calls — batched into the same dynamic Mesh!)
+            if (_showFootprint)
+            {
+                bool liveImpactShown = showTraj && _buf.HasImpact;
+
+                // 1. Live predicted S-turn roll reversal diamonds (amber) + TAEM Energy Gate diamond (cyan)
+                if (liveImpactShown)
+                {
+                    for (int r = 0; r < _buf.ReversalCount; r++)
+                    {
+                        Vector3d revRel = body.transform.TransformDirection(_buf.Reversals[r].BodyLocalPos);
+                        AddSurfaceDiamond(cam, draw3D, body, revRel, 0.72f, new Color32(245, 158, 11, 255));
+                    }
+                    if (_buf.HasTaemGate)
+                    {
+                        Vector3d gateRel = body.transform.TransformDirection(_buf.TaemGateBodyLocalPos);
+                        AddSurfaceDiamond(cam, draw3D, body, gateRel, 0.85f, new Color32(56, 189, 248, 255));
+                    }
+                }
+
+                // 2. Deorbit Plan Reachable Landing Footprint Polygon & Preview S-Turn Ribbon!
+                if (_plan != null && _plan.Valid && _plan.BodyIndex == body.flightGlobalsIndex)
+                {
+                    if (_plan.FootprintCount >= 3)
+                    {
+                        Color32 fpCol = _plan.Status == DeorbitPlanStatus.Go
+                            ? new Color32(56, 189, 248, 210)
+                            : (_plan.Status == DeorbitPlanStatus.Marginal
+                                ? new Color32(245, 158, 11, 210)
+                                : new Color32(239, 68, 68, 195));
+
+                        int fpN = _plan.FootprintCount;
+                        for (int i = 0; i < fpN; i++)
+                        {
+                            Vector3d a = bodyPos + body.transform.TransformDirection(_plan.FootprintLocalPos[i]);
+                            Vector3d b = bodyPos + body.transform.TransformDirection(_plan.FootprintLocalPos[(i + 1) % fpN]);
+                            AddRibbonSegment(cam, draw3D, a, b, 2.2f, fpCol);
+                        }
+                    }
+
+                    // Show preview S-turn ribbon & reversal diamonds ONLY when live trajectory impact isn't already displayed!
+                    if (!liveImpactShown && _plan.PreviewPointCount >= 2)
+                    {
+                        double dtPlan = now - (_plan.CaptureUT > 1.0 ? _plan.CaptureUT : (_buf != null ? _buf.CaptureUT : now));
+                        QuatD planRotDelta = omegaMag > 1e-12
+                            ? QuatD.AngleAxis(dtPlan * omegaMag, omegaAxis)
+                            : new QuatD(0, 0, 0, 1);
+
+                        Color32 prevCol = new Color32(56, 189, 248, 195);
+                        int pCnt = _plan.PreviewPointCount;
+                        for (int i = 0; i < pCnt - 1; i++)
+                        {
+                            Vector3d rA = bodyFixed ? QuatD.Rotate(planRotDelta, _plan.PreviewPoints[i].BodyFixedRelPos) : _plan.PreviewPoints[i].InertialRelPos;
+                            Vector3d rB = bodyFixed ? QuatD.Rotate(planRotDelta, _plan.PreviewPoints[i + 1].BodyFixedRelPos) : _plan.PreviewPoints[i + 1].InertialRelPos;
+                            double mA = rA.magnitude, mB = rB.magnitude;
+                            if (double.IsNaN(mA) || double.IsNaN(mB) || mA > maxAtmoDrawR || mB > maxAtmoDrawR)
+                                continue;
+                            AddRibbonSegment(cam, draw3D, bodyPos + rA, bodyPos + rB, 2.2f, prevCol);
+                        }
+                        for (int r = 0; r < _plan.ReversalCount; r++)
+                        {
+                            Vector3d revRel = body.transform.TransformDirection(_plan.Reversals[r].BodyLocalPos);
+                            AddSurfaceDiamond(cam, draw3D, body, revRel, 0.72f, new Color32(245, 158, 11, 235));
+                        }
+                    }
+                }
+            }
+
+            // 3. NASA TAEM HAC Cylinder + Extended Centerline + Runway Strip (batched in the same zero-GC Mesh!)
+            if (_termOverlay.Active && _termOverlay.BodyIndex == body.flightGlobalsIndex && _termOverlay.HacRadiusMeters > 100.0)
+            {
+                AddTerminalHacMapOverlay(cam, draw3D, body);
             }
 
             _mesh.Clear(false);
@@ -321,6 +444,66 @@ namespace VectorTrajectories.Rendering
 
             AddRibbonSegment(cam, draw3D, lift - t1 - t2, lift + t1 + t2, 3.2f, col);
             AddRibbonSegment(cam, draw3D, lift - t1 + t2, lift + t1 - t2, 3.2f, col);
+        }
+
+        private void AddSurfaceDiamond(Camera cam, bool draw3D, CelestialBody body, Vector3d bodyRelPos, float sizeScale, Color32 col)
+        {
+            Vector3d worldCenter = body.position + bodyRelPos;
+            Vector3 scaledCenter = (Vector3)ScaledSpace.LocalToScaledSpace(worldCenter);
+            float camDist = Vector3.Distance(_camPos, scaledCenter);
+            double armWorld = Mathf.Clamp(camDist * 0.011f * sizeScale * ScaledSpace.ScaleFactor, (float)(body.Radius * 0.006 * sizeScale), (float)(body.Radius * 0.055 * sizeScale));
+
+            Vector3d up = bodyRelPos.normalized;
+            Vector3d t1 = Vector3d.Cross(up, Math.Abs(up.y) < 0.9 ? Vector3d.up : Vector3d.right).normalized * armWorld;
+            Vector3d t2 = Vector3d.Cross(up, t1).normalized * armWorld;
+            Vector3d lift = worldCenter + up * (armWorld * 0.10);
+
+            Vector3d n = lift + t1;
+            Vector3d e = lift + t2;
+            Vector3d s = lift - t1;
+            Vector3d w = lift - t2;
+
+            AddRibbonSegment(cam, draw3D, n, e, 2.4f, col);
+            AddRibbonSegment(cam, draw3D, e, s, 2.4f, col);
+            AddRibbonSegment(cam, draw3D, s, w, 2.4f, col);
+            AddRibbonSegment(cam, draw3D, w, n, 2.4f, col);
+        }
+
+        private void AddTerminalHacMapOverlay(Camera cam, bool draw3D, CelestialBody body)
+        {
+            Vector3d rwyA = body.GetWorldSurfacePosition(_termOverlay.RwyStartLat, _termOverlay.RwyStartLon, _termOverlay.RwyStartAlt + 15.0);
+            Vector3d rwyB = body.GetWorldSurfacePosition(_termOverlay.RwyEndLat, _termOverlay.RwyEndLon, _termOverlay.RwyEndAlt + 15.0);
+            Vector3d activeThr = _termOverlay.ActiveEndB ? rwyB : rwyA;
+            Vector3d fafPos = body.GetWorldSurfacePosition(_termOverlay.FafLat, _termOverlay.FafLon, _termOverlay.FafAlt);
+            Vector3d wp1Pos = body.GetWorldSurfacePosition(_termOverlay.Wp1Lat, _termOverlay.Wp1Lon, _termOverlay.Wp1Alt);
+
+            // Bright emerald runway bar + cyan extended glideslope centerline to FAF
+            AddRibbonSegment(cam, draw3D, rwyA, rwyB, 3.8f, new Color32(34, 197, 94, 255));
+            AddRibbonSegment(cam, draw3D, activeThr, fafPos, 2.4f, new Color32(56, 189, 248, 235));
+
+            // 32-segment amber HAC cylinder ring at FAF altitude
+            Vector3d hacCtr = body.GetWorldSurfacePosition(_termOverlay.HacCenterLat, _termOverlay.HacCenterLon, _termOverlay.FafAlt);
+            Vector3d up = (hacCtr - body.position).normalized;
+            Vector3d bUp = body.transform.up;
+            Vector3d n = bUp - up * Vector3d.Dot(bUp, up);
+            if (n.sqrMagnitude < 1e-8) n = Vector3d.forward;
+            n.Normalize();
+            Vector3d e = Vector3d.Cross(up, n).normalized;
+
+            const int segs = 32;
+            double r = _termOverlay.HacRadiusMeters;
+            Color32 hacCol = new Color32(245, 158, 11, 225);
+            Vector3d prevPt = hacCtr + n * r;
+            for (int i = 1; i <= segs; i++)
+            {
+                double ang = (2.0 * Math.PI * i) / segs;
+                Vector3d curPt = hacCtr + (n * Math.Cos(ang) + e * Math.Sin(ang)) * r;
+                AddRibbonSegment(cam, draw3D, prevPt, curPt, 2.0f, hacCol);
+                prevPt = curPt;
+            }
+
+            // WP1 tangent entry marker
+            AddSurfaceDiamond(cam, draw3D, body, wp1Pos - body.position, 0.55f, new Color32(56, 189, 248, 240));
         }
 
         private void AddRibbonSegment(Camera cam, bool draw3D, Vector3d a, Vector3d b, float width, Color32 col)

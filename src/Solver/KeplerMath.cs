@@ -156,7 +156,13 @@ namespace VectorTrajectories.Solver
 
             r = e.R0 * fCoeff + e.V0 * gCoeff;
             double rMag = r.magnitude;
-            if (rMag < 1e-3 || double.IsNaN(rMag))
+            if (rMag < 1e-3 || double.IsNaN(rMag) || double.IsInfinity(rMag))
+            {
+                r = e.R0;
+                v = e.V0;
+                return false;
+            }
+            if (e.Eccentricity < 0.999 && e.ApoapsisRadius > 0.0 && !double.IsInfinity(e.ApoapsisRadius) && rMag > e.ApoapsisRadius * 2.5)
             {
                 r = e.R0;
                 v = e.V0;
@@ -166,7 +172,7 @@ namespace VectorTrajectories.Solver
             double fDot = (sqrtMu / (rMag * r0)) * (zf * s - 1.0) * chi;
             double gDot = 1.0 - (chiSq / rMag) * c;
             v = e.R0 * fDot + e.V0 * gDot;
-            return !double.IsNaN(v.x);
+            return !double.IsNaN(v.x) && !double.IsInfinity(v.x);
         }
 
         /// <summary>

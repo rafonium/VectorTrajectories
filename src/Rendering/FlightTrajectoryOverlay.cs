@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 using VectorTrajectories.Core;
 
@@ -13,13 +14,16 @@ namespace VectorTrajectories.Rendering
         private static Material _glMat;
 
         private TrajectoryBuffer _buf;
+        private TerminalOverlayData _termOverlay;
         private TargetProfileState _target;
         private TrajectoriesSettings _cfg;
         private Vessel _vessel;
 
-        public void Bind(TrajectoryBuffer buf, TargetProfileState target, TrajectoriesSettings cfg, Vessel vessel)
+        public void Bind(TrajectoryBuffer buf, TargetProfileState target, TrajectoriesSettings cfg, Vessel vessel,
+            in TerminalOverlayData termOverlay = default)
         {
             _buf = buf;
+            _termOverlay = termOverlay;
             _target = target;
             _cfg = cfg;
             _vessel = vessel;
@@ -41,11 +45,15 @@ namespace VectorTrajectories.Rendering
 
         private void OnPostRender()
         {
-            if (_cfg == null || !_cfg.DisplayTrajectories || !_cfg.DisplayInFlight) return;
-            if (MapView.MapIsEnabled || _vessel == null || _buf == null || _buf.PointCount < 2) return;
-
+            if (_cfg == null || MapView.MapIsEnabled || _vessel == null) return;
             CelestialBody body = _vessel.mainBody;
-            if (body == null || _buf.BodyIndex != body.flightGlobalsIndex) return;
+            if (body == null) return;
+
+            bool drawTraj = _cfg.DisplayTrajectories && _cfg.DisplayInFlight && _buf != null &&
+                            _buf.PointCount >= 2 && _buf.BodyIndex == body.flightGlobalsIndex;
+            bool drawTerm = _termOverlay.Active && _termOverlay.BodyIndex == body.flightGlobalsIndex &&
+                            _termOverlay.HacRadiusMeters > 100.0 && (_cfg.DisplayInFlight || _cfg.DisplayTrajectories);
+            if (!drawTraj && !drawTerm) return;
 
             EnsureMaterial();
             if (_glMat == null) return;
@@ -54,62 +62,152 @@ namespace VectorTrajectories.Rendering
             Vector3d bodyPos = body.position;
             bool bodyFixed = _cfg.BodyFixedMode;
 
-            // Body rotation correction since buffer capture so body-fixed curve stays pinned to terrain!
-            double dtSinceCap = now - _buf.CaptureUT;
-            double omegaMag = body.angularVelocity.magnitude;
-            QuatD rotDelta = omegaMag > 1e-12
-                ? QuatD.AngleAxis(dtSinceCap * omegaMag, body.angularVelocity / omegaMag)
-                : new QuatD(0, 0, 0, 1);
-
             GL.PushMatrix();
             _glMat.SetPass(0);
             GL.Begin(GL.LINES);
 
-            bool hasPrev = false;
-            Vector3 prev = _vessel.CoM;
-            int count = _buf.PointCount;
-
-            for (int i = 0; i < count; i++)
+            if (drawTraj)
             {
-                TrajectorySample s = _buf.Points[i];
-                if (s.UT < now) continue;
+                // Body rotation correction since buffer capture so body-fixed curve stays pinned to terrain!
+                double dtSinceCap = now - _buf.CaptureUT;
+                double omegaMag = body.angularVelocity.magnitude;
+                QuatD rotDelta = omegaMag > 1e-12
+                    ? QuatD.AngleAxis(dtSinceCap * omegaMag, body.angularVelocity / omegaMag)
+                    : new QuatD(0, 0, 0, 1);
 
-                Vector3d rel = bodyFixed ? QuatD.Rotate(rotDelta, s.BodyFixedRelPos) : s.InertialRelPos;
-                Vector3 cur = (Vector3)(bodyPos + rel);
+                bool hasPrev = false;
+                Vector3 prev = _vessel.CoM;
+                int count = _buf.PointCount;
 
-                Color col = SampleColor(s);
-                if (!hasPrev)
+                for (int i = 0; i < count; i++)
                 {
-                    GL.Color(col);
-                    GL.Vertex(prev);
-                    GL.Vertex(cur);
-                    hasPrev = true;
+                    TrajectorySample s = _buf.Points[i];
+                    if (s.UT < now) continue;
+
+                    Vector3d rel = bodyFixed ? QuatD.Rotate(rotDelta, s.BodyFixedRelPos) : s.InertialRelPos;
+                    Vector3 cur = (Vector3)(bodyPos + rel);
+
+                    Color col = SampleColor(s);
+                    if (!hasPrev)
+                    {
+                        GL.Color(col);
+                        GL.Vertex(prev);
+                        GL.Vertex(cur);
+                        hasPrev = true;
+                    }
+                    else
+                    {
+                        GL.Color(col);
+                        GL.Vertex(prev);
+                        GL.Vertex(cur);
+                    }
+                    prev = cur;
                 }
-                else
+
+                // Impact surface crosshair (red/amber)
+                if (_buf.HasImpact)
                 {
-                    GL.Color(col);
-                    GL.Vertex(prev);
-                    GL.Vertex(cur);
+                    Vector3d impRel = body.transform.TransformDirection(_buf.ImpactBodyLocalPos);
+                    DrawCrosshair(bodyPos + impRel, impRel.normalized, new Color(0.937f, 0.267f, 0.267f, 0.95f));
                 }
-                prev = cur;
+
+                // Target surface crosshair (emerald green)
+                if (_target != null && _target.HasTarget && _target.Body == body && _target.WorldRelPos.HasValue)
+                {
+                    Vector3d tgtRel = _target.WorldRelPos.Value;
+                    DrawCrosshair(bodyPos + tgtRel, tgtRel.normalized, new Color(0.133f, 0.773f, 0.369f, 0.95f));
+                }
             }
 
-            // Impact surface crosshair (red/amber)
-            if (_buf.HasImpact)
+            if (drawTerm)
             {
-                Vector3d impRel = body.transform.TransformDirection(_buf.ImpactBodyLocalPos);
-                DrawCrosshair(bodyPos + impRel, impRel.normalized, new Color(0.937f, 0.267f, 0.267f, 0.95f));
-            }
-
-            // Target surface crosshair (emerald green)
-            if (_target != null && _target.HasTarget && _target.Body == body && _target.WorldRelPos.HasValue)
-            {
-                Vector3d tgtRel = _target.WorldRelPos.Value;
-                DrawCrosshair(bodyPos + tgtRel, tgtRel.normalized, new Color(0.133f, 0.773f, 0.369f, 0.95f));
+                DrawTerminalHacFlightOverlay(body);
             }
 
             GL.End();
             GL.PopMatrix();
+        }
+
+        private void DrawTerminalHacFlightOverlay(CelestialBody body)
+        {
+            Vector3d rwyA = body.GetWorldSurfacePosition(_termOverlay.RwyStartLat, _termOverlay.RwyStartLon, _termOverlay.RwyStartAlt + 3.0);
+            Vector3d rwyB = body.GetWorldSurfacePosition(_termOverlay.RwyEndLat, _termOverlay.RwyEndLon, _termOverlay.RwyEndAlt + 3.0);
+            Vector3d activeThr = _termOverlay.ActiveEndB ? rwyB : rwyA;
+            Vector3d farEnd = _termOverlay.ActiveEndB ? rwyA : rwyB;
+
+            // Skip drawing in Flight camera if > 65 km away (keeps view crisp in orbit)
+            if ((_vessel.GetWorldPos3D() - activeThr).sqrMagnitude > 65000.0 * 65000.0) return;
+
+            Vector3d up = (activeThr - body.position).normalized;
+            Vector3d rwyVec = farEnd - activeThr;
+            double rwyLen = rwyVec.magnitude;
+            if (rwyLen < 50.0) return;
+            Vector3d rwyFwd = rwyVec / rwyLen;
+            Vector3d rwyRight = Vector3d.Cross(up, rwyFwd).normalized;
+
+            // 1. 3D Runway Outline Box (emerald green, 60 m wide) + Aiming Point crossbar (+120 m)
+            Vector3d halfW = rwyRight * 30.0;
+            Vector3d aimPt = activeThr + rwyFwd * Math.Min(120.0, rwyLen * 0.25);
+            Color rwyCol = new Color(0.133f, 0.773f, 0.369f, 0.95f);
+            GL.Color(rwyCol);
+            EmitLine(activeThr - halfW, farEnd - halfW);
+            EmitLine(activeThr + halfW, farEnd + halfW);
+            EmitLine(activeThr - halfW, activeThr + halfW);
+            EmitLine(farEnd - halfW, farEnd + halfW);
+            EmitLine(aimPt - halfW * 1.4, aimPt + halfW * 1.4);
+
+            // 2. 3D ILS Glideslope Centerline + Distance Gate Chevrons from Aim Point to FAF (cyan)
+            Vector3d fafPos = body.GetWorldSurfacePosition(_termOverlay.FafLat, _termOverlay.FafLon, _termOverlay.FafAlt);
+            Color gsCol = new Color(0.220f, 0.741f, 0.973f, 0.92f);
+            GL.Color(gsCol);
+            EmitLine(aimPt, fafPos);
+
+            Vector3d gsVec = fafPos - aimPt;
+            double gsLen = gsVec.magnitude;
+            int gates = Math.Max(2, Math.Min(7, (int)(gsLen / 1500.0)));
+            for (int g = 1; g <= gates; g++)
+            {
+                double t = (double)g / gates;
+                Vector3d gp = aimPt + gsVec * t;
+                double halfSpan = 35.0 + t * 140.0;
+                double vTick = 12.0 + t * 45.0;
+                Vector3d rOff = rwyRight * halfSpan;
+                Vector3d uOff = up * vTick;
+                EmitLine(gp - rOff, gp + rOff);
+                EmitLine(gp - rOff, gp - rOff + uOff);
+                EmitLine(gp + rOff, gp + rOff + uOff);
+            }
+
+            // 3. 3D HAC Cylinder Ring at FAF altitude (amber, 36 segments) + WP1 entry vertical guide
+            Vector3d hacCtr = body.GetWorldSurfacePosition(_termOverlay.HacCenterLat, _termOverlay.HacCenterLon, _termOverlay.FafAlt);
+            Vector3d hUp = (hacCtr - body.position).normalized;
+            Vector3d bUp = body.transform.up;
+            Vector3d hN = bUp - hUp * Vector3d.Dot(bUp, hUp);
+            if (hN.sqrMagnitude < 1e-8) hN = Vector3d.forward;
+            hN.Normalize();
+            Vector3d hE = Vector3d.Cross(hUp, hN).normalized;
+
+            const int segs = 36;
+            double r = _termOverlay.HacRadiusMeters;
+            GL.Color(new Color(0.961f, 0.620f, 0.043f, 0.85f));
+            Vector3d prevPt = hacCtr + hN * r;
+            for (int i = 1; i <= segs; i++)
+            {
+                double ang = (2.0 * Math.PI * i) / segs;
+                Vector3d curPt = hacCtr + (hN * Math.Cos(ang) + hE * Math.Sin(ang)) * r;
+                EmitLine(prevPt, curPt);
+                prevPt = curPt;
+            }
+
+            Vector3d wp1Pos = body.GetWorldSurfacePosition(_termOverlay.Wp1Lat, _termOverlay.Wp1Lon, _termOverlay.Wp1Alt);
+            GL.Color(gsCol);
+            EmitLine(wp1Pos - hUp * 250.0, wp1Pos + hUp * 250.0);
+        }
+
+        private static void EmitLine(Vector3d a, Vector3d b)
+        {
+            GL.Vertex((Vector3)a);
+            GL.Vertex((Vector3)b);
         }
 
         private void DrawCrosshair(Vector3d worldPos, Vector3d up, Color col)

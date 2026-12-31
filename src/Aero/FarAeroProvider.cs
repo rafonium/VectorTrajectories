@@ -176,7 +176,7 @@ namespace VectorTrajectories.Aero
         /// <summary>
         /// Worker-thread-safe FAR aerodynamic force evaluation at a predicted trajectory point.
         /// Uses either the lazy 24x19x20 worker cache (normalized by rho*v^2) or direct exact FARVesselSnapshot!
-        /// Optional liftCosScale scales vertical lift by cos(effectiveBank) for S-turn reentry prediction
+        /// Supports full 3-DOF banked lift modulation: vertical (liftCosScale) AND lateral (liftSinScale)
         /// with ZERO extra FAR snapshot calls or cache dimensions!
         /// Returns force in kN in the predicted point's world frame.
         /// </summary>
@@ -189,7 +189,10 @@ namespace VectorTrajectories.Aero
             double angleOfAttack,
             double ut,
             StockAeroData atmoTable,
-            double liftCosScale = 1.0)
+            double liftCosScale = 1.0,
+            double liftSinScale = 0.0,
+            double dragBias = 1.0,
+            double liftBias = 1.0)
         {
             if (altitude >= patch.AtmoDepth || !patch.HasAtmosphere)
                 return Vector3d.zero;
@@ -205,18 +208,19 @@ namespace VectorTrajectories.Aero
                 // EXACT mode: compute real lat/lon/alt at UT and evaluate FARVesselSnapshot directly!
                 Vector3d latLonAlt = ComputeBodyLatLonAlt(in patch, relPos, ut, req.CaptureUT, altitude);
                 Vector3d fExact = EvaluateExactVesselAxes(req, airVel, speed, relPos, angleOfAttack, latLonAlt, ut);
-                if (Math.Abs(liftCosScale - 1.0) <= 1e-4)
+                if (Math.Abs(liftCosScale - 1.0) <= 1e-4 && Math.Abs(liftSinScale) <= 1e-4 &&
+                    Math.Abs(dragBias - 1.0) <= 1e-4 && Math.Abs(liftBias - 1.0) <= 1e-4)
                     return fExact;
 
                 Vector3d vd = airVel / speed;
-                double fDrag = Vector3d.Dot(fExact, vd);
-                Vector3d sd = Vector3d.Cross(vd, relPos);
+                double fDrag = Vector3d.Dot(fExact, vd) * dragBias;
+                Vector3d sd = Vector3d.Cross(vd, relPos); // LEFT of velocity vector
                 double sdSq = sd.sqrMagnitude;
                 if (sdSq < 1e-12) return vd * fDrag;
                 sd /= Math.Sqrt(sdSq);
                 Vector3d lu = Vector3d.Cross(sd, vd).normalized;
-                double fLift = Vector3d.Dot(fExact, lu);
-                return vd * fDrag + lu * (fLift * liftCosScale);
+                double fLift = Vector3d.Dot(fExact, lu) * liftBias;
+                return vd * fDrag + lu * (fLift * liftCosScale) - sd * (fLift * liftSinScale);
             }
 
             if (_cacheSnapshotVersion != req.FarSnapshotVersion || _cacheBodyIndex != patch.BodyIndex)
@@ -262,17 +266,80 @@ namespace VectorTrajectories.Aero
             Vector2d packed = c0 * (1.0 - th) + c1 * th;
 
             double qScale = density * speedSq;
-            double fDragAxis = packed.x * qScale; // component along airVelDir
-            double fLiftAxis = packed.y * qScale * liftCosScale; // vertical lift modulated by cos(effectiveBank)
+            double fDragAxis = packed.x * qScale * dragBias;        // along airVelDir (negative = drag)
+            double fLiftMag  = packed.y * qScale * liftBias;        // perpendicular lift magnitude (signed)
 
             Vector3d velDir = airVel / speed;
-            Vector3d side = Vector3d.Cross(velDir, relPos);
+            Vector3d side = Vector3d.Cross(velDir, relPos);         // LEFT of velocity vector
             double sideSq = side.sqrMagnitude;
             if (sideSq < 1e-12)
                 return velDir * fDragAxis;
             side /= Math.Sqrt(sideSq);
             Vector3d liftUp = Vector3d.Cross(side, velDir).normalized;
-            return velDir * fDragAxis + liftUp * fLiftAxis;
+            // +bank tilts lift RIGHT (-side) in Unity left-handed coords!
+            return velDir * fDragAxis + liftUp * (fLiftMag * liftCosScale) - side * (fLiftMag * liftSinScale);
+        }
+
+        /// <summary>
+        /// Fast canonical worker-thread evaluation returning (fAlongVel kN, fLiftUp kN) at (speed, alt, aoa).
+        /// Shares the lazy 3D cache -> used by AeroPolarSolver at near-zero cost!
+        /// </summary>
+        public void EvaluateCanonicalDragLiftWorker(
+            SolveRequest req,
+            in OrbitalPatchSeed patch,
+            StockAeroData atmoTable,
+            double speed,
+            double altitude,
+            double angleOfAttack,
+            out double fAlongVelKN,
+            out double fLiftUpKN)
+        {
+            fAlongVelKN = 0.0;
+            fLiftUpKN = 0.0;
+            if (altitude >= patch.AtmoDepth || !patch.HasAtmosphere || speed < 1.0)
+                return;
+
+            double density = atmoTable != null ? atmoTable.SampleDensity(altitude) : 0.0;
+            if (density < 1e-10) return;
+
+            if (_cacheSnapshotVersion != req.FarSnapshotVersion || _cacheBodyIndex != patch.BodyIndex)
+                ClearCache(req.FarSnapshotVersion, patch.BodyIndex, patch.AtmoDepth);
+
+            double vNorm = Math.Sqrt(Math.Min(1.0, speed / MaxCacheVel));
+            double fv = Math.Max(0.0, Math.Min(VelRes - 1.0001, vNorm * (VelRes - 1)));
+            int iv = (int)fv;
+            double tv = fv - iv;
+
+            double fa = Math.Max(0.0, Math.Min(AoaRes - 1.0001, (angleOfAttack / Math.PI * 0.5 + 0.5) * (AoaRes - 1)));
+            int ia = (int)fa;
+            double ta = fa - ia;
+
+            double hNorm = Math.Pow(Math.Max(0.0, Math.Min(1.0, altitude / _cacheAtmoDepth)), 2.0 / 3.0);
+            double fh = Math.Max(0.0, Math.Min(AltRes - 1.0001, hNorm * (AltRes - 1)));
+            int ih = (int)fh;
+            double th = fh - ih;
+
+            Vector2d p000 = GetOrComputeCell(req, in patch, atmoTable, iv,     ia,     ih);
+            Vector2d p100 = GetOrComputeCell(req, in patch, atmoTable, iv + 1, ia,     ih);
+            Vector2d p010 = GetOrComputeCell(req, in patch, atmoTable, iv,     ia + 1, ih);
+            Vector2d p110 = GetOrComputeCell(req, in patch, atmoTable, iv + 1, ia + 1, ih);
+            Vector2d p001 = GetOrComputeCell(req, in patch, atmoTable, iv,     ia,     ih + 1);
+            Vector2d p101 = GetOrComputeCell(req, in patch, atmoTable, iv + 1, ia,     ih + 1);
+            Vector2d p011 = GetOrComputeCell(req, in patch, atmoTable, iv,     ia + 1, ih + 1);
+            Vector2d p111 = GetOrComputeCell(req, in patch, atmoTable, iv + 1, ia + 1, ih + 1);
+
+            Vector2d c00 = p000 * (1.0 - tv) + p100 * tv;
+            Vector2d c10 = p010 * (1.0 - tv) + p110 * tv;
+            Vector2d c01 = p001 * (1.0 - tv) + p101 * tv;
+            Vector2d c11 = p011 * (1.0 - tv) + p111 * tv;
+
+            Vector2d c0 = c00 * (1.0 - ta) + c10 * ta;
+            Vector2d c1 = c01 * (1.0 - ta) + c11 * ta;
+            Vector2d packed = c0 * (1.0 - th) + c1 * th;
+
+            double qScale = density * speed * speed;
+            fAlongVelKN = packed.x * qScale;
+            fLiftUpKN = packed.y * qScale;
         }
 
         private Vector2d GetOrComputeCell(SolveRequest req, in OrbitalPatchSeed patch, StockAeroData atmoTable, int iv, int ia, int ih)

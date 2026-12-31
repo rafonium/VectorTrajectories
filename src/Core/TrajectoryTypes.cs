@@ -6,6 +6,20 @@ namespace VectorTrajectories.Core
     /// <summary>
     /// Single preallocated sample point along a predicted trajectory (0 B GC).
     /// </summary>
+    public struct TerminalOverlayData
+    {
+        public bool Active;
+        public int BodyIndex;
+        public int Revision;
+        public double RwyStartLat, RwyStartLon, RwyStartAlt;
+        public double RwyEndLat, RwyEndLon, RwyEndAlt;
+        public double HacCenterLat, HacCenterLon, HacRadiusMeters;
+        public double FafLat, FafLon, FafAlt;
+        public double Wp1Lat, Wp1Lon, Wp1Alt;
+        public double GlideslopeDeg;
+        public bool ActiveEndB;
+    }
+
     public struct TrajectorySample
     {
         public Vector3d InertialRelPos;
@@ -14,6 +28,7 @@ namespace VectorTrajectories.Core
         public double UT;
         public float GLoad;
         public bool IsAtmospheric;
+        public bool BreakRibbonBefore;
     }
 
     /// <summary>
@@ -28,6 +43,8 @@ namespace VectorTrajectories.Core
         public Vector3d StartPos;       // body-relative world frame (Y-up)
         public Vector3d StartVel;       // body-relative orbital velocity world frame
         public Vector3d ManeuverDeltaV; // optional burn applied at StartUT
+        public bool IsPreManeuverCoast; // true for parking-orbit coast before first upcoming maneuver node
+        public bool HasNextNode;        // true when another maneuver node follows this patch
         public double BodyRadius;
         public double GravParam;
         public double AtmoDepth;
@@ -86,6 +103,8 @@ namespace VectorTrajectories.Core
     {
         public const int MaxPoints = 1024;
         public const int MaxTerrainBracketPoints = 32;
+        public const int MaxReversals = 8;
+        public const int MaxCorridorSamples = 64;
 
         public readonly TrajectorySample[] Points = new TrajectorySample[MaxPoints];
         public int PointCount;
@@ -95,6 +114,12 @@ namespace VectorTrajectories.Core
         public int TerrainTailCount;
         public bool NeedsTerrainRefine;
         public bool TerrainRefined;
+
+        // Preallocated NASA FNPEG S-turn reversal schedule & Altitude/Drag vs Velocity Energy Corridor samples (0 B GC!)
+        public readonly ReversalEvent[] Reversals = new ReversalEvent[MaxReversals];
+        public int ReversalCount;
+        public readonly EnergyCorridorSample[] CorridorSamples = new EnergyCorridorSample[MaxCorridorSamples];
+        public int CorridorSampleCount;
 
         public int SolveSeq;
         public int BodyIndex = -1;
@@ -119,16 +144,29 @@ namespace VectorTrajectories.Core
         public string AeroModelName = "Stock";
         public bool IsFarBurst;
 
-        // Bank-angle / FNPEG-lite reentry guidance outputs (0 B GC)
+        // Bank-angle / NASA FNPEG Energy Management outputs (0 B GC)
         public bool HasSolvedBank;
-        public double SolvedBankDeg;
+        public double SolvedBankDeg;          // Active commanded |sigma| right now (sigma0)
+        public double SolvedBankFDeg;         // Terminal TAEM bank magnitude (sigmaF)
+        public double SolvedAoATrimDeg;       // Optional secondary AoA energy trim (deg)
+        public double CommandedAoADeg;        // Scheduled AoA at current vessel / entry state (deg)
         public double DownrangeErrMeters;
         public double CrossrangeErrMeters;
+        public double PeakHeatNorm;           // Predicted peak convective heat flux / vehicle limit
+        public double CorridorMarginPct;      // 0..100% energy corridor headroom (50% = centered!)
+        public bool PathConstraintActive;     // True if thermal/G-load guard is actively lofting bank
+        public double AeroDragBias = 1.0;     // Live online drag calibration multiplier
+        public double AeroLiftBias = 1.0;     // Live online lift calibration multiplier
+        public AeroPolarSummary Polar;
+        public bool HasTaemGate;
+        public Vector3d TaemGateBodyLocalPos;
 
         public void Reset()
         {
             PointCount = 0;
             TerrainTailCount = 0;
+            ReversalCount = 0;
+            CorridorSampleCount = 0;
             NeedsTerrainRefine = false;
             TerrainRefined = false;
             BodyIndex = -1;
@@ -150,8 +188,18 @@ namespace VectorTrajectories.Core
             SolveMs = 0.0;
             HasSolvedBank = false;
             SolvedBankDeg = 0.0;
+            SolvedBankFDeg = 0.0;
+            SolvedAoATrimDeg = 0.0;
+            CommandedAoADeg = 0.0;
             DownrangeErrMeters = 0.0;
             CrossrangeErrMeters = 0.0;
+            PeakHeatNorm = 0.0;
+            CorridorMarginPct = 50.0;
+            PathConstraintActive = false;
+            AeroDragBias = 1.0;
+            AeroLiftBias = 1.0;
+            HasTaemGate = false;
+            TaemGateBodyLocalPos = Vector3d.zero;
         }
     }
 
@@ -161,7 +209,7 @@ namespace VectorTrajectories.Core
     /// </summary>
     public sealed class SolveRequest
     {
-        public const int MaxPatches = 4;
+        public const int MaxPatches = 6;
 
         public readonly OrbitalPatchSeed[] Patches = new OrbitalPatchSeed[MaxPatches];
         public int PatchCount;
@@ -190,7 +238,7 @@ namespace VectorTrajectories.Core
         // Stock fallback snapshot
         public StockAeroData StockData;
 
-        // Bank-angle / Roll Reversal FNPEG-lite configuration (0 B GC)
+        // Bank-angle / Roll Reversal NASA FNPEG configuration (0 B GC)
         public bool BankGuidanceEnabled;
         public bool SolveOptimalBank;
         public double MaxBankRad;
@@ -200,6 +248,17 @@ namespace VectorTrajectories.Core
         public bool HasTargetOnBody;
         public int TargetBodyIndex = -1;
         public Vector3d TargetBodyLocalPos;
+
+        // Full NASA Energy Management parameters + live online aero sensor handoff
+        public EnergyGuidanceConfig Energy;
+        public bool HasLiveAeroSample;
+        public bool ResetAeroBias;
+        public double LiveActualDragAcc;
+        public double LiveActualLiftAcc;
+        public double LiveAirSpeed;
+        public double LiveAltitude;
+        public double LiveAoARad;
+        public int StockAeroSignature;
     }
 
     public struct DescentBandSnapshot
@@ -210,17 +269,69 @@ namespace VectorTrajectories.Core
     }
 
     /// <summary>
-    /// Immutable thread-safe stock drag-cube + atmosphere lookup snapshot for non-FAR vessels.
+    /// Immutable worker-thread aerodynamic panel captured from StarshipFlaps
+    /// (ModuleStarshipFlap blade, or ModuleStarshipWingFlap MainWing / Elevon).
+    /// Windward normal is pre-projected into the vessel's (Nose, Dorsal, Side) frame for 0 B GC RK4 evaluation.
+    /// </summary>
+    public struct FlapWingSurfaceSample
+    {
+        public double NormalNose;
+        public double NormalDorsal;
+        public double NormalSide;
+        public double AreaM2;
+        public double AspectRatio;
+        public double LiftMult;
+        public double DragMult;
+        public double AeroStrength;
+        public bool IsHybridWing;
+    }
+
+    /// <summary>
+    /// Immutable thread-safe KSP 1.12.5 exact Stock Aerodynamics snapshot:
+    /// - Exact 25x12 (AoA x Mach) bilinear lookup baked once on main thread from real Part.DragCubes
+    ///   (Tip/Surface/Tail/Cd/CdPower), BodyLiftCurve, and ModuleLiftingSurface/ModuleControlSurface
+    ///   (including exact non-perpendicular wing lift-vector drag & internal dragModel!).
+    /// - Exact 128-point log-spaced DragCurvePseudoReynolds table (handles 2x-4x RSS upper-atmo drag!).
+    /// - Exact 3D StarshipFlaps/HybridWing surfaces (zero double-counting).
+    /// - Automatic fallback to scalar DragArea/LiftArea when HasExactTable is false (offline tests).
     /// </summary>
     public sealed class StockAeroData
     {
         public const int AltSamples = 256;
+        public const int PseudoReSamples = 128;
+        public const int ExactAoaCount = 25;
+        public const int ExactMachCount = 12;
+
+        // Non-uniform AoA grid (radians) packing dense resolution in [-60..+60] deg + full [-180..+180] coverage
+        public static readonly double[] ExactAoaGridDeg =
+        {
+            -180.0, -160.0, -135.0, -90.0, -75.0, -60.0, -50.0, -40.0, -30.0, -20.0, -12.0, -6.0,
+            0.0,
+            6.0, 12.0, 20.0, 30.0, 40.0, 50.0, 60.0, 75.0, 90.0, 135.0, 160.0, 180.0
+        };
+
+        public static readonly double[] ExactMachGrid =
+        {
+            0.0, 0.4, 0.8, 0.95, 1.1, 1.4, 2.0, 3.5, 5.5, 10.0, 16.0, 25.0
+        };
+
         public double AtmoDepth;
         public double BodyRadius;
-        public double DragAreaPrograde;   // Cd*A m^2 (approx sum from part drag cubes)
-        public double DragAreaRetrograde; // Cd*A m^2
-        public double DragAreaBroadside;  // Cd*A m^2
-        public double LiftArea;           // Cl*A m^2
+        public double DragAreaPrograde;   // Fallback scalar Cd*A m^2
+        public double DragAreaRetrograde; // Fallback scalar Cd*A m^2
+        public double DragAreaBroadside;  // Fallback scalar Cd*A m^2
+        public double LiftArea;           // Fallback scalar Cl*A m^2
+
+        // Exact KSP 1.12.5 Stock Aero 25x12 precomputed table (flat index = ia * ExactMachCount + im)
+        public bool HasExactTable;
+        public float[] ExactCubeDrag;     // DragMult * DragCubeMult * Sum(areaDrag)  [multiply by q_kPa * pseudoRe]
+        public float[] ExactWingAlongVel; // Sum(wing lift/drag along velDir) / q_kPa [multiply by q_kPa]
+        public float[] ExactTotalLift;    // Sum(bodyLift + wingLift along liftUp) / q_kPa [multiply by q_kPa]
+        public readonly float[] PseudoReTable = new float[PseudoReSamples]; // log10(rho*v) in [-5 .. +4]
+
+        public FlapWingSurfaceSample[] FlapWingSurfaces;
+        public bool VesselHasFlapModules;
+        public bool HasFlapWings => FlapWingSurfaces != null && FlapWingSurfaces.Length > 0;
         public readonly double[] DensityTable = new double[AltSamples];
         public readonly double[] SpeedOfSoundTable = new double[AltSamples];
 
@@ -245,6 +356,73 @@ namespace VectorTrajectories.Core
             if (idx >= AltSamples - 1) return SpeedOfSoundTable[AltSamples - 1];
             double frac = t - idx;
             return SpeedOfSoundTable[idx] * (1.0 - frac) + SpeedOfSoundTable[idx + 1] * frac;
+        }
+
+        public double SamplePseudoRe(double rhoTimesSpeed)
+        {
+            if (!HasExactTable) return 1.0;
+            double logRe = Math.Log10(Math.Max(1e-5, rhoTimesSpeed));
+            double t = ((logRe + 5.0) / 9.0) * (PseudoReSamples - 1);
+            if (t <= 0.0) return PseudoReTable[0];
+            int idx = (int)t;
+            if (idx >= PseudoReSamples - 1) return PseudoReTable[PseudoReSamples - 1];
+            double frac = t - idx;
+            return PseudoReTable[idx] * (1.0 - frac) + PseudoReTable[idx + 1] * frac;
+        }
+
+        public void SampleExactStockCoeffs(double aoaRad, double mach, out double cubeDrag, out double wingAlongVel, out double totalLift)
+        {
+            double aoaDeg = aoaRad * (180.0 / Math.PI);
+            while (aoaDeg > 180.0) aoaDeg -= 360.0;
+            while (aoaDeg < -180.0) aoaDeg += 360.0;
+
+            int ia = 0;
+            double ta = 0.0;
+            if (aoaDeg <= ExactAoaGridDeg[0]) { ia = 0; ta = 0.0; }
+            else if (aoaDeg >= ExactAoaGridDeg[ExactAoaCount - 1]) { ia = ExactAoaCount - 2; ta = 1.0; }
+            else
+            {
+                int lo = 0, hi = ExactAoaCount - 1;
+                while (hi - lo > 1)
+                {
+                    int mid = (lo + hi) >> 1;
+                    if (ExactAoaGridDeg[mid] <= aoaDeg) lo = mid;
+                    else hi = mid;
+                }
+                ia = lo;
+                ta = (aoaDeg - ExactAoaGridDeg[lo]) / Math.Max(1e-6, ExactAoaGridDeg[hi] - ExactAoaGridDeg[lo]);
+            }
+
+            int im = 0;
+            double tm = 0.0;
+            if (mach <= ExactMachGrid[0]) { im = 0; tm = 0.0; }
+            else if (mach >= ExactMachGrid[ExactMachCount - 1]) { im = ExactMachCount - 2; tm = 1.0; }
+            else
+            {
+                int lo = 0, hi = ExactMachCount - 1;
+                while (hi - lo > 1)
+                {
+                    int mid = (lo + hi) >> 1;
+                    if (ExactMachGrid[mid] <= mach) lo = mid;
+                    else hi = mid;
+                }
+                im = lo;
+                tm = (mach - ExactMachGrid[lo]) / Math.Max(1e-6, ExactMachGrid[hi] - ExactMachGrid[lo]);
+            }
+
+            int i00 = ia * ExactMachCount + im;
+            int i01 = i00 + 1;
+            int i10 = (ia + 1) * ExactMachCount + im;
+            int i11 = i10 + 1;
+
+            double w00 = (1.0 - ta) * (1.0 - tm);
+            double w01 = (1.0 - ta) * tm;
+            double w10 = ta * (1.0 - tm);
+            double w11 = ta * tm;
+
+            cubeDrag = ExactCubeDrag[i00] * w00 + ExactCubeDrag[i01] * w01 + ExactCubeDrag[i10] * w10 + ExactCubeDrag[i11] * w11;
+            wingAlongVel = ExactWingAlongVel[i00] * w00 + ExactWingAlongVel[i01] * w01 + ExactWingAlongVel[i10] * w10 + ExactWingAlongVel[i11] * w11;
+            totalLift = ExactTotalLift[i00] * w00 + ExactTotalLift[i01] * w01 + ExactTotalLift[i10] * w10 + ExactTotalLift[i11] * w11;
         }
     }
 }
