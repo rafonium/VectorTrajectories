@@ -460,11 +460,12 @@ namespace VectorTrajectories.Core
             _scratchPlanReq.BudgetDv = Math.Max(5.0, budgetDv);
             _scratchPlanReq.DvMode = dvMode == 1 ? DeorbitDvMode.ExactBudget : DeorbitDvMode.CorridorOptimal;
             _scratchPlanReq.SearchMode = searchMode == 1 ? DeorbitSearchMode.Earliest : DeorbitSearchMode.Cheapest;
-            _scratchPlanReq.MaxOrbitsToScan = Math.Max(1, Math.Min(24, maxOrbits));
+            _scratchPlanReq.MaxOrbitsToScan = Math.Max(1, Math.Min(64, maxOrbits));
             _scratchPlanReq.ForcedOrbitIndex = forcedOrbitIndex;
             _scratchPlanReq.MaxNodes = Math.Max(1, Math.Min(2, maxNodes));
             _scratchPlanReq.Energy = _energyCfg;
             _scratchPlanReq.Energy.Enabled = true;
+            PopulateSkyGateConfig(body, ref _scratchPlanReq.Energy);
             _scratchPlanReq.Entry = DescentProfile.Entry.Snapshot();
             _scratchPlanReq.High = DescentProfile.High.Snapshot();
             _scratchPlanReq.Low = DescentProfile.Low.Snapshot();
@@ -480,6 +481,7 @@ namespace VectorTrajectories.Core
             _scratchPlanReq.UseFar = _farSnapshot != null && _farSnapOffThread;
             _scratchPlanReq.FarOffMainThread = _farSnapOffThread;
             _scratchPlanReq.StockData = _stockData;
+            _scratchPlanReq.StockAeroSignature = _stockAeroSig;
 
             _solver.SubmitDeorbitPlanRequest(_scratchPlanReq);
             return true;
@@ -904,6 +906,7 @@ namespace VectorTrajectories.Core
             _scratchReq.InvertLift = _bankInvertLift;
             _scratchReq.TerminalCutoffMach = _bankCutoffMach;
             _scratchReq.Energy = _energyCfg;
+            PopulateSkyGateConfig(body, ref _scratchReq.Energy);
 
             _scratchReq.HasLiveAeroSample = _aeroEstimator.HasFreshSample;
             _scratchReq.ResetAeroBias = _aeroEstimator.ResetRequested;
@@ -916,6 +919,33 @@ namespace VectorTrajectories.Core
 
             BuildPatchSeeds(v, ut, _scratchReq);
             _solver.SubmitRequest(_scratchReq);
+        }
+
+        private void PopulateSkyGateConfig(CelestialBody body, ref EnergyGuidanceConfig cfg)
+        {
+            if (body == null || !body.atmosphere || cfg.VehicleClass != EntryVehicleClass.Spaceplane)
+            {
+                cfg.SkyGateAltMeters = 0.0;
+                cfg.HasSkyGatePos = false;
+                cfg.SkyGateBodyLocalPos = Vector3d.zero;
+                return;
+            }
+
+            cfg.SkyGateAltMeters = Math.Max(4200.0, Math.Min(10000.0, body.atmosphereDepth * 0.0715));
+
+            // When TaemHacController has locked the active runway FAF on this body, aim FNPEG & DeorbitPlanner
+            // straight at the 3D Imaginary-Line Sky Gate (FafLat, FafLon @ 10 km RSS / 5 km Kerbin)!
+            if (_termOverlay.Active && _termOverlay.BodyIndex == body.flightGlobalsIndex && _termOverlay.HacRadiusMeters > 100.0)
+            {
+                double gateAlt = Math.Max(0.0, _termOverlay.RwyStartAlt) + cfg.SkyGateAltMeters;
+                cfg.SkyGateBodyLocalPos = body.GetRelSurfacePosition(_termOverlay.FafLat, _termOverlay.FafLon, gateAlt);
+                cfg.HasSkyGatePos = true;
+            }
+            else
+            {
+                cfg.HasSkyGatePos = false;
+                cfg.SkyGateBodyLocalPos = Vector3d.zero;
+            }
         }
 
         private void BuildPatchSeeds(Vessel v, double ut, SolveRequest req)

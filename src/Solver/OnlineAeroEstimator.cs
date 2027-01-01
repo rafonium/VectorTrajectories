@@ -59,11 +59,13 @@ namespace VectorTrajectories.Solver
                 return;
             }
 
-            bool inAtmo = body.atmosphere && v.altitude < body.atmosphereDepth && v.dynamicPressurekPa >= 0.35 && v.mach >= 0.80;
+            bool inAtmo = body.atmosphere && v.altitude < body.atmosphereDepth && v.dynamicPressurekPa >= 0.25 && v.mach >= 0.35;
             bool thrusting = FlightInputHandler.state != null && FlightInputHandler.state.mainThrottle > 0.005f;
+            bool rcsTranslating = v.ActionGroups[KSPActionGroup.RCS] && FlightInputHandler.state != null &&
+                (Mathf.Abs(FlightInputHandler.state.X) > 0.05f || Mathf.Abs(FlightInputHandler.state.Y) > 0.05f || Mathf.Abs(FlightInputHandler.state.Z) > 0.05f);
             bool railWarp = TimeWarp.fetch != null && TimeWarp.WarpMode == TimeWarp.Modes.HIGH && TimeWarp.CurrentRate > 1.01f;
 
-            if (!inAtmo || thrusting || railWarp)
+            if (!inAtmo || thrusting || rcsTranslating || railWarp)
             {
                 _hasPrev = false;
                 if (!body.atmosphere || v.altitude >= body.atmosphereDepth)
@@ -115,6 +117,11 @@ namespace VectorTrajectories.Solver
             Transform rt = v.ReferenceTransform;
             Vector3d nose = rt != null ? (Vector3d)rt.up.normalized : velDir;
             Vector3d dorsal = rt != null ? (Vector3d)(-rt.forward.normalized) : relPos.normalized;
+            Vector3d right = rt != null ? (Vector3d)rt.right.normalized : Vector3d.Cross(dorsal, nose).normalized;
+            double sideDot = Math.Abs(Vector3d.Dot(velDir, right));
+            if (sideDot > 0.14) // Skip noisy calibration sample during > 8 deg sideslip / rapid roll reversals
+                return;
+
             double cosA = Math.Max(-1.0, Math.Min(1.0, Vector3d.Dot(velDir, nose)));
             double sinA = -Vector3d.Dot(velDir, dorsal);
 

@@ -56,7 +56,21 @@ namespace VectorTrajectories.Solver
         private const double ReversalCooldownSec = 14.0;
 
         /// <summary>
-        /// Computes normalized specific energy progress s in [0, 1] from entry state (e0) to TAEM target energy (eF).
+        /// Resolves the target safe altitude (m AGL) for Spaceplane 3D Imaginary-Line Sky Gate targeting:
+        /// 10.0 km AGL on RSS Earth (140 km atmo), auto-scaled to 5.0 km AGL on Stock Kerbin (70 km atmo).
+        /// Returns 0 for Starship (Mach-gated) and Capsule (surface impact).
+        /// </summary>
+        public static double ResolveSkyGateAltMeters(in OrbitalPatchSeed patch, in EnergyGuidanceConfig energy)
+        {
+            if (!energy.Enabled || energy.VehicleClass != EntryVehicleClass.Spaceplane || !patch.HasAtmosphere || patch.AtmoDepth < 1000.0)
+                return 0.0;
+            if (energy.SkyGateAltMeters > 100.0)
+                return Math.Min(patch.AtmoDepth * 0.35, energy.SkyGateAltMeters);
+            return Math.Max(4200.0, Math.Min(10000.0, patch.AtmoDepth * 0.0715));
+        }
+
+        /// <summary>
+        /// Computes normalized specific energy progress s in [0, 1] from entry state (e0) to TAEM/Sky Gate target energy (eF).
         /// </summary>
         public static double ComputeEnergyBounds(
             in OrbitalPatchSeed patch,
@@ -64,6 +78,7 @@ namespace VectorTrajectories.Solver
             Vector3d entryVel,
             StockAeroData atmo,
             double taemCutoffMach,
+            double skyGateAltMeters,
             out double e0,
             out double eF)
         {
@@ -71,9 +86,21 @@ namespace VectorTrajectories.Solver
             Vector3d air0 = entryVel - Vector3d.Cross(patch.BodyAngularVel, entryPos);
             e0 = 0.5 * air0.sqrMagnitude - patch.GravParam / r0;
 
-            double taemAlt = taemCutoffMach > 0.25 ? Math.Min(patch.AtmoDepth * 0.20, Math.Max(3000.0, patch.AtmoDepth * 0.14)) : 0.0;
-            double sosTaem = atmo != null ? Math.Max(180.0, atmo.SampleSpeedOfSound(taemAlt)) : 295.0;
-            double vTaem = Math.Max(60.0, taemCutoffMach * sosTaem);
+            double taemAlt;
+            double vTaem;
+            if (skyGateAltMeters > 100.0)
+            {
+                taemAlt = skyGateAltMeters;
+                double sosGate = atmo != null ? Math.Max(180.0, atmo.SampleSpeedOfSound(taemAlt)) : 298.0;
+                double gateMach = Math.Max(0.85, Math.Min(1.35, taemCutoffMach > 0.25 ? taemCutoffMach * 0.65 : 1.15));
+                vTaem = gateMach * sosGate;
+            }
+            else
+            {
+                taemAlt = taemCutoffMach > 0.25 ? Math.Min(patch.AtmoDepth * 0.20, Math.Max(3000.0, patch.AtmoDepth * 0.14)) : 0.0;
+                double sosTaem = atmo != null ? Math.Max(180.0, atmo.SampleSpeedOfSound(taemAlt)) : 295.0;
+                vTaem = Math.Max(60.0, taemCutoffMach * sosTaem);
+            }
             eF = 0.5 * vTaem * vTaem - patch.GravParam / (patch.BodyRadius + taemAlt);
 
             double span = e0 - eF;
@@ -320,23 +347,29 @@ namespace VectorTrajectories.Solver
             double vOrb = Math.Sqrt(patch.GravParam / Math.Max(1000.0, patch.BodyRadius));
             double taemCutMach = req.Energy.Enabled ? Math.Max(0.0, req.Energy.TaemCutoffMach) : 0.0;
             double taemDistM = req.Energy.Enabled ? Math.Max(0.0, req.Energy.TaemDistanceMeters) : 0.0;
+            double skyGateAlt = ResolveSkyGateAltMeters(in patch, in req.Energy);
+            bool useSkyGate = skyGateAlt > 100.0;
+            bool hasTarget = req.HasTargetOnBody && req.TargetBodyIndex == patch.BodyIndex;
+            bool useExplicitSkyGatePos = useSkyGate && req.Energy.HasSkyGatePos && req.Energy.SkyGateBodyLocalPos.sqrMagnitude > 1.0;
+            Vector3d activeTargetLocalPos = useExplicitSkyGatePos ? req.Energy.SkyGateBodyLocalPos : req.TargetBodyLocalPos;
+            double activeStandoffM = useExplicitSkyGatePos ? 0.0 : taemDistM;
             double maxBankRad = Math.Max(0.0, Math.Min(Math.PI * 0.97, req.Energy.MaxBankRad));
             double minCosBank = Math.Cos(maxBankRad);
             double rollRateRad = Math.Max(2.0 * Deg2Rad, Math.Min(35.0 * Deg2Rad, req.Energy.RollRateRadSec));
             double baseCorrDeg = Math.Max(1.5, Math.Min(25.0, req.Energy.CorridorDeg));
 
             // Specific energy normalization span [e0 -> eF]
-            double eSpan = ComputeEnergyBounds(in patch, pos, vel, req.StockData, taemCutMach, out double e0, out double eF);
+            double eSpan = ComputeEnergyBounds(in patch, pos, vel, req.StockData, taemCutMach, skyGateAlt, out double e0, out double eF);
 
             // Lift polarity multiplier (auto-aligns natural lift sign, flipped by user's InvertLift toggle!)
             int liftPolarity = (polar.Valid && polar.NaturalLiftSign < 0 ? -1 : 1) * (req.Energy.InvertLift ? -1 : 1);
 
             // 3-DOF embedded S-turn roll reversal state
             int bankSign = forcedSign < 0 ? -1 : 1;
-            if (enableSTurns && req.HasTargetOnBody && req.TargetBodyIndex == patch.BodyIndex)
+            if (enableSTurns && hasTarget)
             {
-                // Initialize turn direction toward target azimuth if unforced!
-                double initAzm = ComputeTargetAzimuthDeg(in patch, invBodyRot, pos, vel, ut, req.CaptureUT, req.TargetBodyLocalPos);
+                // Initialize turn direction toward Sky Gate / target azimuth if unforced!
+                double initAzm = ComputeTargetAzimuthDeg(in patch, invBodyRot, pos, vel, ut, req.CaptureUT, activeTargetLocalPos);
                 if (forcedSign == 0)
                     bankSign = initAzm >= 0.0 ? 1 : -1;
             }
@@ -353,7 +386,6 @@ namespace VectorTrajectories.Solver
             double taemUT = ut;
             double taemAlt = 0.0;
             double taemSpeed = 0.0;
-            bool hasTarget = req.HasTargetOnBody && req.TargetBodyIndex == patch.BodyIndex;
 
             // Energy corridor sampling evenly spaced by velocity drop (~64 samples -> 0 B GC, works even at low speed!)
             double nextCorrVel = Math.Sqrt((vel - Vector3d.Cross(patch.BodyAngularVel, pos)).sqrMagnitude);
@@ -440,8 +472,19 @@ namespace VectorTrajectories.Solver
                         dt = Math.Max(0.12, stabDt);
                 }
 
-                // Check TAEM Energy Gate crossing (Spaceplane Mach 2.0 / Starship Mach 0.85)
-                if (!capturedTaem && taemCutMach > 0.25 && qKpa >= MinQForBankKpa && mach <= taemCutMach)
+                // Check TAEM / 3D Sky Gate crossing:
+                // - Spaceplane: Safe-altitude Sky Gate on Imaginary Runway Line (10 km AGL RSS / 5 km Kerbin, or Mach <= 0.55 failsafe)
+                // - Starship / others: Mach-gated overhead belly-flop crossing (Mach <= taemCutMach)
+                bool gateCrossedNow = false;
+                if (!capturedTaem && qKpa >= MinQForBankKpa)
+                {
+                    if (useSkyGate)
+                        gateCrossedNow = alt <= skyGateAlt || (mach <= 0.55 && alt <= skyGateAlt * 1.6);
+                    else if (taemCutMach > 0.25)
+                        gateCrossedNow = mach <= taemCutMach;
+                }
+
+                if (gateCrossedNow)
                 {
                     capturedTaem = true;
                     taemLocalPos = QuatD.Rotate(invBodyRot, TrajectorySolver.RotateToBodyFixed(in patch, pos, ut, req.CaptureUT));
@@ -453,11 +496,15 @@ namespace VectorTrajectories.Solver
                         outBuf.HasTaemGate = true;
                         outBuf.TaemGateBodyLocalPos = taemLocalPos;
                     }
-                    // Fast trial shortcut: when targeting TAEM standoff gate (Spaceplane/Starship), stop immediately at TAEM!
-                    if (!isFull && taemDistM > 500.0)
+                    // Fast trial shortcut: stop immediately at 10 km Sky Gate (Spaceplane) or TAEM gate (Starship)!
+                    if (!isFull && (useSkyGate || activeStandoffM > 500.0))
                     {
-                        ComputeGateErrors(patch.BodyRadius, refLocalPos, refLocalVel, taemLocalPos, req.TargetBodyLocalPos,
-                            taemDistM, out double gDr, out double gCr, out double gMiss);
+                        double gDr = 0.0, gCr = 0.0, gMiss = 0.0;
+                        if (hasTarget)
+                        {
+                            ComputeGateErrors(patch.BodyRadius, refLocalPos, refLocalVel, taemLocalPos, activeTargetLocalPos,
+                                activeStandoffM, out gDr, out gCr, out gMiss);
+                        }
                         return new TrialResult
                         {
                             Impacted = true,
@@ -477,9 +524,10 @@ namespace VectorTrajectories.Solver
                     }
                 }
 
-                // In full visual/verification runs for winged spaceplanes: once past TAEM and slowed to subsonic approach
-                // (Mach <= 0.65 or > 7 min past TAEM gate), terminate cleanly at pilot handoff instead of gliding indefinitely!
-                if (isFull && capturedTaem && taemDistM > 500.0 && (mach <= 0.65 || (ut - taemUT) > 420.0))
+                // In full visual/verification runs for winged spaceplanes: once past Sky Gate / TAEM and slowed to subsonic
+                // approach (or > 3 min past Sky Gate), terminate cleanly instead of gliding indefinitely!
+                double postGateLimitSec = useSkyGate ? 180.0 : 420.0;
+                if (isFull && capturedTaem && (useSkyGate || activeStandoffM > 500.0) && (mach <= 0.65 || (ut - taemUT) > postGateLimitSec))
                 {
                     if (recordBuf)
                     {
@@ -495,8 +543,8 @@ namespace VectorTrajectories.Solver
                     double drH = 0.0, crH = 0.0, missH = 0.0;
                     if (hasTarget)
                     {
-                        ComputeGateErrors(patch.BodyRadius, refLocalPos, refLocalVel, taemLocalPos, req.TargetBodyLocalPos,
-                            taemDistM, out drH, out crH, out missH);
+                        ComputeGateErrors(patch.BodyRadius, refLocalPos, refLocalVel, taemLocalPos, activeTargetLocalPos,
+                            activeStandoffM, out drH, out crH, out missH);
                     }
                     return new TrialResult
                     {
@@ -511,7 +559,7 @@ namespace VectorTrajectories.Solver
                         EndUT = ut,
                         EndAlt = alt,
                         EndAirSpeed = airSpd,
-                        EndLocalPos = handoffLocal,
+                        EndLocalPos = useSkyGate ? taemLocalPos : handoffLocal,
                         ExitPos = pos,
                         ExitVel = vel,
                         ReversalCount = revCount
@@ -523,12 +571,22 @@ namespace VectorTrajectories.Solver
                 double sProg = Math.Max(0.0, Math.Min(1.0, (e0 - eCur) / eSpan));
                 double cmdSigmaMag = sigma0Rad + sProg * (sigmaFRad - sigma0Rad);
 
-                // Smooth wings-level fade below TAEM cutoff Mach
-                if (req.Energy.Enabled && taemCutMach > 0.1 && mach < taemCutMach)
+                // Smooth wings-level fade below gate cutoff:
+                // - Spaceplane Sky Gate: keep full bank authority all the way down to skyGateAlt, fading only once crossed!
+                // - Starship / others: fade smoothly below TAEM cutoff Mach
+                if (req.Energy.Enabled)
                 {
-                    double lowM = taemCutMach * 0.65;
-                    double tFade = mach <= lowM ? 0.0 : (mach - lowM) / Math.Max(0.05, taemCutMach - lowM);
-                    cmdSigmaMag *= tFade;
+                    if (useSkyGate)
+                    {
+                        if (capturedTaem)
+                            cmdSigmaMag = 0.0;
+                    }
+                    else if (taemCutMach > 0.1 && mach < taemCutMach)
+                    {
+                        double lowM = taemCutMach * 0.65;
+                        double tFade = mach <= lowM ? 0.0 : (mach - lowM) / Math.Max(0.05, taemCutMach - lowM);
+                        cmdSigmaMag *= tFade;
+                    }
                 }
 
                 // Compute heat flux & vertical speed for Path-Constraint + Phugoid Guard
@@ -565,10 +623,10 @@ namespace VectorTrajectories.Solver
                 }
                 else if (qKpa < MinQForBankKpa)
                 {
-                    // Pre-entry / thin upper atmo: hold wings-level, pre-align bankSign toward target
+                    // Pre-entry / thin upper atmo: hold wings-level, pre-align bankSign toward Sky Gate / target
                     if (enableSTurns && hasTarget)
                     {
-                        double azm = ComputeTargetAzimuthDeg(in patch, invBodyRot, pos, vel, ut, req.CaptureUT, req.TargetBodyLocalPos);
+                        double azm = ComputeTargetAzimuthDeg(in patch, invBodyRot, pos, vel, ut, req.CaptureUT, activeTargetLocalPos);
                         if (Math.Abs(azm) > 1.0) bankSign = azm >= 0.0 ? 1 : -1;
                     }
                     curBankRad = MoveAngleSafe(curBankRad, 0.0, rollRateRad * dt);
@@ -577,22 +635,22 @@ namespace VectorTrajectories.Solver
                 }
                 else
                 {
-                    if (enableSTurns && hasTarget && effSigmaMag >= 0.12 && (!capturedTaem || taemCutMach <= 0.25))
+                    if (enableSTurns && hasTarget && effSigmaMag >= 0.12 && (!capturedTaem || (!useSkyGate && taemCutMach <= 0.25)))
                     {
                         // 3-regime NASA Space Shuttle S-turn corridor scaled by vehicle L/D:
                         // - High hypersonic (Mach >= 8): wide deadband (~11 deg) + 45s cooldown -> 1-2 sweeping S-turns (zero chatter!)
                         // - Mid entry (Mach 8 -> 3.5): tapers 11 -> 3.2 deg + 24s cooldown -> 1-2 clean mid-course reversals
-                        // - Pre-TAEM alignment (Mach < 3.5): tapers 3.2 -> 1.1 deg + 12s cooldown -> nails TAEM gate < 3 km!
+                        // - Pre-Sky-Gate alignment (Mach < 3.5): tapers 3.2 -> 0.9 deg + 12s cooldown -> nails Sky Gate ±1 km!
                         double ldScale = polar.Valid ? Math.Max(0.14, Math.Min(1.0, polar.HypersonicLD / 0.85)) : 1.0;
                         double scaledBaseCorr = Math.Max(0.85, baseCorrDeg * ldScale);
-                        double lowM = Math.Max(0.5, taemCutMach);
+                        double lowM = useSkyGate ? 1.0 : Math.Max(0.5, taemCutMach);
                         double activeCorr;
                         double effCooldown;
                         if (ldScale > 0.60)
                         {
                             double hiCorr = Math.Min(18.0, scaledBaseCorr * 1.35);
                             double midCorr = Math.Max(2.2, scaledBaseCorr * 0.42);
-                            double preTaemCorr = Math.Max(0.9, scaledBaseCorr * 0.15);
+                            double preTaemCorr = Math.Max(0.85, scaledBaseCorr * 0.15);
                             if (mach >= 8.0)
                             {
                                 activeCorr = hiCorr;
@@ -619,13 +677,15 @@ namespace VectorTrajectories.Solver
                             effCooldown = mach < lowM + 2.5 ? 10.0 : ReversalCooldownSec;
                         }
 
-                        double azm = ComputeTargetAzimuthDeg(in patch, invBodyRot, pos, vel, ut, req.CaptureUT, req.TargetBodyLocalPos);
+                        double azm = ComputeTargetAzimuthDeg(in patch, invBodyRot, pos, vel, ut, req.CaptureUT, activeTargetLocalPos);
 
-                        // Suppress flips only once practically inside the TAEM standoff gate itself
+                        // Suppress flips only once practically inside the Sky Gate / TAEM standoff itself
                         Vector3d curLocal = QuatD.Rotate(invBodyRot, TrajectorySolver.RotateToBodyFixed(in patch, pos, ut, req.CaptureUT));
-                        double remAng = Math.Acos(Math.Max(-1.0, Math.Min(1.0, Vector3d.Dot(curLocal.normalized, req.TargetBodyLocalPos.normalized))));
+                        double remAng = Math.Acos(Math.Max(-1.0, Math.Min(1.0, Vector3d.Dot(curLocal.normalized, activeTargetLocalPos.normalized))));
                         double remDistM = remAng * patch.BodyRadius;
-                        double noFlipDistM = Math.Max(taemDistM * 1.15, patch.BodyRadius * 0.004);
+                        double noFlipDistM = useSkyGate
+                            ? Math.Max(activeStandoffM * 1.15, patch.BodyRadius * 0.0018)
+                            : Math.Max(activeStandoffM * 1.15, patch.BodyRadius * 0.004);
 
                         bool cooled = (ut - lastRevUT) >= effCooldown;
                         bool revLeft = bankSign > 0 && azm < -activeCorr;
@@ -652,10 +712,10 @@ namespace VectorTrajectories.Solver
                     }
 
                     double desiredSigned = bankSign * effSigmaMag;
-                    // Smooth final heading alignment below TAEM gate (or when very low bank is required)
+                    // Smooth final heading alignment below TAEM/Sky Gate (or when very low bank is required)
                     if (enableSTurns && hasTarget && (capturedTaem || effSigmaMag < 0.14))
                     {
-                        double azmFin = ComputeTargetAzimuthDeg(in patch, invBodyRot, pos, vel, ut, req.CaptureUT, req.TargetBodyLocalPos);
+                        double azmFin = ComputeTargetAzimuthDeg(in patch, invBodyRot, pos, vel, ut, req.CaptureUT, activeTargetLocalPos);
                         double alignRad = Math.Max(-0.38, Math.Min(0.38, (azmFin * 1.4) * Deg2Rad));
                         if (capturedTaem)
                             desiredSigned = alignRad;
@@ -718,6 +778,51 @@ namespace VectorTrajectories.Solver
 
                 double nextAlt = nextR - patch.BodyRadius;
 
+                // Exact linear sub-step interpolation when descending through Spaceplane Sky Gate (10 km RSS / 5 km Kerbin)
+                // -> eliminates dt altitude quantization jitter so FNPEG & DeorbitPlanner secant solvers are C-infinity smooth!
+                if (useSkyGate && !capturedTaem && qKpa >= MinQForBankKpa && alt > skyGateAlt && nextAlt <= skyGateAlt)
+                {
+                    double gFrac = Math.Max(0.0, Math.Min(1.0, (alt - skyGateAlt) / Math.Max(1e-6, alt - nextAlt)));
+                    Vector3d gPos = pos + (nextPos - pos) * gFrac;
+                    Vector3d gVel = vel + (nextVel - vel) * gFrac;
+                    double gUT = ut + dt * gFrac;
+                    capturedTaem = true;
+                    taemLocalPos = QuatD.Rotate(invBodyRot, TrajectorySolver.RotateToBodyFixed(in patch, gPos, gUT, req.CaptureUT));
+                    taemUT = gUT;
+                    taemAlt = skyGateAlt;
+                    taemSpeed = (gVel - Vector3d.Cross(patch.BodyAngularVel, gPos)).magnitude;
+                    if (recordBuf)
+                    {
+                        outBuf.HasTaemGate = true;
+                        outBuf.TaemGateBodyLocalPos = taemLocalPos;
+                    }
+                    if (!isFull)
+                    {
+                        double gDr = 0.0, gCr = 0.0, gMiss = 0.0;
+                        if (hasTarget)
+                        {
+                            ComputeGateErrors(patch.BodyRadius, refLocalPos, refLocalVel, taemLocalPos, activeTargetLocalPos,
+                                activeStandoffM, out gDr, out gCr, out gMiss);
+                        }
+                        return new TrialResult
+                        {
+                            Impacted = true,
+                            HitTaemGate = true,
+                            DownrangeErrMeters = gDr,
+                            CrossrangeErrMeters = gCr,
+                            TotalMissMeters = gMiss,
+                            PeakG = maxG,
+                            PeakHeatNorm = peakHeat,
+                            PathConstrained = anyConstrained,
+                            EndUT = taemUT,
+                            EndAlt = taemAlt,
+                            EndAirSpeed = taemSpeed,
+                            EndLocalPos = taemLocalPos,
+                            ReversalCount = revCount
+                        };
+                    }
+                }
+
                 if (recordBuf && (alt <= terrainCeiling || nextAlt <= terrainCeiling))
                 {
                     if (outBuf.TerrainTailCount == 0)
@@ -762,13 +867,14 @@ namespace VectorTrajectories.Solver
                     }
 
                     Vector3d impLocal = QuatD.Rotate(invBodyRot, TrajectorySolver.RotateToBodyFixed(in patch, impPos, impUT, req.CaptureUT));
-                    Vector3d evalLocal = (capturedTaem && taemDistM > 500.0) ? taemLocalPos : impLocal;
-                    double evalStandoff = (capturedTaem && taemDistM > 500.0) ? taemDistM : 0.0;
+                    bool useGatePos = capturedTaem && (useSkyGate || activeStandoffM > 500.0);
+                    Vector3d evalLocal = useGatePos ? taemLocalPos : impLocal;
+                    double evalStandoff = useGatePos ? activeStandoffM : 0.0;
 
                     double dr = 0.0, cr = 0.0, miss = 0.0;
                     if (hasTarget)
                     {
-                        ComputeGateErrors(patch.BodyRadius, refLocalPos, refLocalVel, evalLocal, req.TargetBodyLocalPos,
+                        ComputeGateErrors(patch.BodyRadius, refLocalPos, refLocalVel, evalLocal, activeTargetLocalPos,
                             evalStandoff, out dr, out cr, out miss);
                     }
 
@@ -782,10 +888,10 @@ namespace VectorTrajectories.Solver
                         PeakG = maxG,
                         PeakHeatNorm = peakHeat,
                         PathConstrained = anyConstrained,
-                        EndUT = impUT,
-                        EndAlt = 0.0,
-                        EndAirSpeed = airSpd,
-                        EndLocalPos = impLocal,
+                        EndUT = useGatePos ? taemUT : impUT,
+                        EndAlt = useGatePos ? taemAlt : 0.0,
+                        EndAirSpeed = useGatePos ? taemSpeed : airSpd,
+                        EndLocalPos = useGatePos ? taemLocalPos : impLocal,
                         ExitPos = impPos,
                         ExitVel = impVel,
                         ReversalCount = revCount
@@ -827,9 +933,10 @@ namespace VectorTrajectories.Solver
                 double drT = 0.0, crT = 0.0, missT = 0.0;
                 if (hasTarget)
                 {
-                    Vector3d evalPos = taemDistM > 500.0 ? taemLocalPos : lastLocal;
-                    double evalOff = taemDistM > 500.0 ? taemDistM : 0.0;
-                    ComputeGateErrors(patch.BodyRadius, refLocalPos, refLocalVel, evalPos, req.TargetBodyLocalPos,
+                    bool useGatePosT = useSkyGate || activeStandoffM > 500.0;
+                    Vector3d evalPos = useGatePosT ? taemLocalPos : lastLocal;
+                    double evalOff = useGatePosT ? activeStandoffM : 0.0;
+                    ComputeGateErrors(patch.BodyRadius, refLocalPos, refLocalVel, evalPos, activeTargetLocalPos,
                         evalOff, out drT, out crT, out missT);
                 }
 
@@ -843,9 +950,9 @@ namespace VectorTrajectories.Solver
                     PeakG = maxG,
                     PeakHeatNorm = peakHeat,
                     PathConstrained = anyConstrained,
-                    EndUT = ut,
-                    EndAlt = pos.magnitude - patch.BodyRadius,
-                    EndLocalPos = lastLocal,
+                    EndUT = taemUT,
+                    EndAlt = taemAlt,
+                    EndLocalPos = useSkyGate ? taemLocalPos : lastLocal,
                     ExitPos = pos,
                     ExitVel = vel,
                     ReversalCount = revCount

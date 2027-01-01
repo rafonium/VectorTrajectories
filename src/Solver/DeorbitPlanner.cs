@@ -25,8 +25,8 @@ namespace VectorTrajectories.Solver
         private const double G0 = 9.80665;
         private const double Deg2Rad = Math.PI / 180.0;
         private const double Rad2Deg = 180.0 / Math.PI;
-        private const int MaxCandidates = 128;
-        private const int MaxTopRefine = 10;
+        private const int MaxCandidates = 192;
+        private const int MaxTopRefine = 14;
         private const int MaxRetroLevels = 8;
         private const int MaxActiveProfiles = 6;
 
@@ -39,6 +39,7 @@ namespace VectorTrajectories.Solver
             public double FlightSec;
             public double PeakG;
             public double PeakHeatNorm;
+            public double EntryPeRadius;
             public double MinRangeKm;
             public double MaxRangeKm;
             public double MaxCrossrangeKm;
@@ -61,6 +62,10 @@ namespace VectorTrajectories.Solver
             public double EstNml2;
             public double EstTot2;
             public bool Feas2;
+            public bool CanPhase2N;
+            public double EstPhaseDv;
+            public double EstPhaseTot;
+            public bool FeasPhase2N;
             public double BestEstDv;
             public bool AnyFeasible;
         }
@@ -125,6 +130,7 @@ namespace VectorTrajectories.Solver
                 dst.SolveMs = _sw.Elapsed.TotalMilliseconds;
                 return;
             }
+            req.StockData?.EnsureExactTableBaked();
 
             dst.BodyIndex = patch.BodyIndex;
             KeplerMath.Elements orb = KeplerMath.ComputeElements(patch.StartPos, patch.StartVel, patch.StartUT, patch.GravParam);
@@ -196,11 +202,15 @@ namespace VectorTrajectories.Solver
             dst.MaxRangeKm = nomProf.MaxRangeKm;
             dst.MaxCrossrangeKm = nomProf.MaxCrossrangeKm;
 
-            // Step 3: Exact centerline analytical scan across ALL 0..MaxOrbits-1 (up to 24 orbits, < 1 ms!)
-            int maxOrbits = Math.Max(1, Math.Min(24, req.MaxOrbitsToScan));
+            // Step 3: Exact centerline analytical scan across ALL 0..MaxOrbits-1 (up to 64 orbits, < 2 ms!)
+            int maxOrbits = Math.Max(1, Math.Min(64, req.MaxOrbitsToScan));
             int forcedOrbit = req.ForcedOrbitIndex;
             QuatD invBodyRot = QuatD.Inverse(patch.BodyRotAtCapture);
-            Vector3d tgtUnit = req.TargetBodyLocalPos.normalized;
+            bool useSkyGateTarget = req.Energy.VehicleClass == EntryVehicleClass.Spaceplane &&
+                                    req.Energy.HasSkyGatePos && req.Energy.SkyGateBodyLocalPos.sqrMagnitude > 1.0;
+            Vector3d tgtUnit = useSkyGateTarget
+                ? req.Energy.SkyGateBodyLocalPos.normalized
+                : req.TargetBodyLocalPos.normalized;
 
             int startOrb = (forcedOrbit >= 0 && forcedOrbit < maxOrbits) ? forcedOrbit : 0;
             int endOrb = (forcedOrbit >= 0 && forcedOrbit < maxOrbits) ? forcedOrbit : (maxOrbits - 1);
@@ -209,7 +219,7 @@ namespace VectorTrajectories.Solver
             int candCount = ScanPassCandidates(
                 req, in orb, in patch, invBodyRot, tgtUnit,
                 activeProfileCount, startOrb, endOrb, maxSafeBudget, maxNodes, vAtRef,
-                out double minEstReqDv);
+                out double minEstReqDv, out double minEstPhase2NDv);
 
             if (candCount <= 0)
             {
@@ -316,8 +326,8 @@ namespace VectorTrajectories.Solver
             dst.PredictedMissMeters = finalTr.TotalMissMeters;
             dst.PredictedCrossrangeKm = Math.Abs(finalTr.CrossrangeErrMeters) * 0.001;
 
-            bool safeG = finalTr.PeakG <= req.Energy.MaxGForceLimit * 1.12;
-            bool safeHeat = finalTr.PeakHeatNorm <= 1.05;
+            bool safeG = finalTr.PeakG <= req.Energy.MaxGForceLimit * 1.15;
+            bool safeHeat = finalTr.PeakHeatNorm <= 1.35;
             bool goodCorridor = bestPlan.Fnpeg.CorridorMarginPct >= 8.0 && bestPlan.Fnpeg.CorridorMarginPct <= 92.0;
 
             if (!finalTr.Impacted || finalTr.SkippedOut)
@@ -342,6 +352,8 @@ namespace VectorTrajectories.Solver
                 dst.Status = DeorbitPlanStatus.Unreachable;
                 if (forcedOrbit >= 0)
                     dst.StatusSummary = $"P#{forcedOrbit} OUT OF REACH · TRY PASS AUTO";
+                else if (maxNodes == 1 && minEstPhase2NDv <= budgetDv)
+                    dst.StatusSummary = $"USE 2N PHASING (~{Math.Ceiling(minEstPhase2NDv):0} m/s) OR +ORB";
                 else if (minEstReqDv < 1e8 && minEstReqDv > budgetDv)
                     dst.StatusSummary = $"LOW ΔV · NEED ~{Math.Ceiling(minEstReqDv):0} m/s OR +ORB";
                 else
@@ -426,13 +438,14 @@ namespace VectorTrajectories.Solver
             int outCount = 1;
 
             // Keep EVERY additional safe physical level strictly in ascending RetroDv order (0 -> levelCount-1)!
-            // Because we NEVER drop lower levels when BudgetDv increases, higher budgets are a STRICT SUPERSET
-            // of lower budgets -> 100% provable mathematical monotonicity!
+            // Do NOT kill steeper retrograde profiles solely on the conservative Sutton-Graves proxy up to 1.65:
+            // on low-AoA / low-L/D craft, steeper burns (Theta ~ 90-120 deg, |sin| ~ 0.95) provide 3x better
+            // 1-Node plane-change leverage while still flying safely under MaxG!
             for (int i = 0; i < levelCount && outCount < MaxActiveProfiles; i++)
             {
                 if (i == bestIdx) continue;
                 ref readonly RetroProfile c = ref _levels[i];
-                if (c.PeakG > req.Energy.MaxGForceLimit * 1.06 || c.PeakHeatNorm > 1.02)
+                if (c.PeakG > req.Energy.MaxGForceLimit * 1.18 || c.PeakHeatNorm > 1.65)
                     continue;
                 _activeProfiles[outCount] = c;
                 CalibrateProfileFootprint(req, in patch, in orb, far, refBurnUT, rBurn, vBurn, invBodyRot, dragBias, liftBias, ref _activeProfiles[outCount]);
@@ -481,8 +494,8 @@ namespace VectorTrajectories.Solver
             // Purely physical score — ZERO dependence on BudgetDv -> provable monotonicity!
             double gSoft = Math.Max(0.0, tr.PeakG - req.Energy.MaxGForceLimit * 0.85) * 65.0;
             double gHard = tr.PeakG > req.Energy.MaxGForceLimit ? (500.0 + (tr.PeakG - req.Energy.MaxGForceLimit) * 180.0) : 0.0;
-            double hSoft = Math.Max(0.0, tr.PeakHeatNorm - 0.88) * 140.0;
-            double hHard = tr.PeakHeatNorm > 1.00 ? (500.0 + (tr.PeakHeatNorm - 1.00) * 300.0) : 0.0;
+            double hSoft = Math.Max(0.0, tr.PeakHeatNorm - 1.05) * 110.0;
+            double hHard = tr.PeakHeatNorm > 1.35 ? (420.0 + (tr.PeakHeatNorm - 1.35) * 260.0) : 0.0;
             double durPen = durSec > idealDurSec ? ((durSec - idealDurSec) / idealDurSec) * 32.0 : 0.0;
             double dvPen = (candDv / Math.Max(30.0, 260.0 * vScale)) * 16.0;
 
@@ -498,6 +511,8 @@ namespace VectorTrajectories.Solver
             if (approxOrbs > 0.72 && ang < Math.PI * 0.6)
                 ang += 2.0 * Math.PI;
 
+            Vector3d postV0 = vBurn - vBurn.normalized * candDv;
+            KeplerMath.Elements postEl = KeplerMath.ComputeElements(rBurn, postV0, refBurnUT, patch.GravParam);
             prof.Valid = true;
             prof.RetroDv = candDv;
             prof.PostMass = mPost;
@@ -505,6 +520,7 @@ namespace VectorTrajectories.Solver
             prof.FlightSec = durSec;
             prof.PeakG = tr.PeakG;
             prof.PeakHeatNorm = tr.PeakHeatNorm;
+            prof.EntryPeRadius = postEl.Valid ? postEl.PeriapsisRadius : (patch.BodyRadius + patch.AtmoDepth * 0.40);
             prof.Polar = polar;
             prof.MaxCrossrangeKm = Math.Max(5.0, polar.EstMaxCrossrangeKm * 0.65);
             prof.EntryScore = 100.0 - gSoft - gHard - hSoft - hHard - durPen - dvPen;
@@ -573,12 +589,15 @@ namespace VectorTrajectories.Solver
             double maxBudgetDv,
             int maxNodes,
             double vRef,
-            out double minEstRequiredDv)
+            out double minEstRequiredDv,
+            out double minEstPhase2NDv)
         {
             int count = 0;
             minEstRequiredDv = 1e9;
+            minEstPhase2NDv = 1e9;
             const double scanLeadSec = 75.0;
             const int coarsePerOrbit = 48;
+            double phaseLeadUT = req.CaptureUT + 65.0;
 
             for (int pIdx = 0; pIdx < activeProfileCount; pIdx++)
             {
@@ -601,13 +620,13 @@ namespace VectorTrajectories.Solver
                     double dtStep = scanSpan / coarsePerOrbit;
 
                     EvaluateAnalyticalPass(in orb, in patch, invBodyRot, tgtUnit, tStart, prof.ThetaRad, prof.FlightSec,
-                        out double prevDr, out double prevCr, out bool prevFront);
+                        out double prevDr, out double prevCr, out _, out bool prevFront);
 
                     for (int s = 1; s <= coarsePerOrbit; s++)
                     {
                         double tCur = tStart + s * dtStep;
                         EvaluateAnalyticalPass(in orb, in patch, invBodyRot, tgtUnit, tCur, prof.ThetaRad, prof.FlightSec,
-                            out double curDr, out double curCr, out bool curFront);
+                            out double curDr, out double curCr, out _, out bool curFront);
 
                         // Detect genuine forward-hemisphere downrange zero-crossing (ignore +/-pi antipode wrap!)
                         bool crossesZero = (prevDr >= 0.0 && curDr <= 0.0) || (prevDr <= 0.0 && curDr >= 0.0);
@@ -625,7 +644,7 @@ namespace VectorTrajectories.Solver
                                 frac = Math.Max(0.15, Math.Min(0.85, frac));
                                 double mid = lo + (hi - lo) * frac;
                                 EvaluateAnalyticalPass(in orb, in patch, invBodyRot, tgtUnit, mid, prof.ThetaRad, prof.FlightSec,
-                                    out double midDr, out double midCr, out _);
+                                    out double midDr, out double midCr, out _, out _);
                                 if (loDr * midDr <= 0.0) { hi = mid; hiDr = midDr; curCr = midCr; }
                                 else { lo = mid; loDr = midDr; curCr = midCr; }
                                 if (Math.Abs(midDr) < 1e-4) break;
@@ -633,14 +652,14 @@ namespace VectorTrajectories.Solver
 
                             double candUT = 0.5 * (lo + hi);
                             EvaluateAnalyticalPass(in orb, in patch, invBodyRot, tgtUnit, candUT, prof.ThetaRad, prof.FlightSec,
-                                out double finDr, out double finCr, out bool finFront);
+                                out double finDr, out double finCr, out double crPerSec, out bool finFront);
 
                             if (finFront && Math.Abs(finDr) < 0.30)
                             {
                                 double absCr = Math.Abs(finCr);
                                 double excessCr = Math.Max(0.0, absCr - safeAeroCr);
 
-                                // 1-Node estimate
+                                // 1-Node estimate (3D coupled Retro + Normal burn)
                                 double estNml1;
                                 double estTot1;
                                 if (excessCr <= 1.0)
@@ -660,7 +679,7 @@ namespace VectorTrajectories.Solver
                                 }
                                 bool feas1 = estTot1 <= maxBudgetDv + 1.0;
 
-                                // 2-Node estimate (Node 1 pure Normal at antinode + Node 2 pure Retrograde)
+                                // 2-Node Option A: Antinode Plane-Align (Node 1 Normal + Node 2 Retrograde)
                                 bool can2N = false;
                                 double node1UT = 0.0;
                                 double theta1ToLand = targetAntinodeAngle;
@@ -690,7 +709,50 @@ namespace VectorTrajectories.Solver
                                     }
                                 }
 
-                                double bestEst = Math.Min(estTot1, can2N ? estTot2 : 1e9);
+                                // 2-Node Option B: NASA Orbital Phasing (Node 1 Prograde/Retrograde period shift + Node 2 Retrograde!)
+                                // Shifts Earth rotation underneath the orbit across M revolutions at 5x-10x lower dV than Normal burns!
+                                bool canPhase2N = false;
+                                double estPhaseDv = 1e9;
+                                double estPhaseTot = 1e9;
+                                bool feasPhase2N = false;
+                                double nOrbs = (candUT - phaseLeadUT) / orb.Period;
+
+                                if (excessCr > 1.0 && nOrbs >= 0.85 && Math.Abs(crPerSec) > 15.0)
+                                {
+                                    // Signed dt needed so finCr + crPerSec * dt = 0 (positive dt -> prograde phasing; negative -> retrograde)
+                                    double dtNeeded = -(Math.Sign(finCr) * excessCr) / crPerSec;
+                                    double dTPerOrb = dtNeeded / nOrbs;
+                                    double signedPhaseDv = (dTPerOrb / orb.Period) * (vRef / 3.0);
+
+                                    // Check safe retrograde phasing floor (Pe must remain > AtmoDepth + 20 km)
+                                    double maxRetroPhase = Math.Max(0.0, (orb.PeriapsisRadius - (patch.BodyRadius + patch.AtmoDepth + 20000.0)) / Math.Max(1.0, 2.0 * orb.SemiMajorAxis) * vRef);
+                                    if (signedPhaseDv < -maxRetroPhase)
+                                    {
+                                        // Retrograde phasing would hit atmosphere -> only allow if prograde shift (wrapping next pass) isn't better
+                                        signedPhaseDv = 1e9;
+                                    }
+
+                                    double absP = Math.Abs(signedPhaseDv);
+                                    if (absP < vRef * 0.20)
+                                    {
+                                        // Prograde phasing raises Ap so Node 2 may need a bit extra; retrograde phasing saves Node 2 dV!
+                                        double estTotP = signedPhaseDv >= 0.0
+                                            ? (prof.RetroDv + absP * 1.35)
+                                            : Math.Max(prof.RetroDv, prof.RetroDv + absP * 0.25);
+                                        if (estTotP < minEstPhase2NDv)
+                                            minEstPhase2NDv = estTotP;
+
+                                        if (maxNodes >= 2)
+                                        {
+                                            canPhase2N = true;
+                                            estPhaseDv = signedPhaseDv;
+                                            estPhaseTot = estTotP;
+                                            feasPhase2N = estTotP <= maxBudgetDv + 1.0;
+                                        }
+                                    }
+                                }
+
+                                double bestEst = Math.Min(estTot1, Math.Min(can2N ? estTot2 : 1e9, canPhase2N ? estPhaseTot : 1e9));
                                 if (bestEst < minEstRequiredDv)
                                     minEstRequiredDv = bestEst;
 
@@ -712,8 +774,12 @@ namespace VectorTrajectories.Solver
                                     EstNml2 = estNml2,
                                     EstTot2 = estTot2,
                                     Feas2 = feas2,
+                                    CanPhase2N = canPhase2N,
+                                    EstPhaseDv = estPhaseDv,
+                                    EstPhaseTot = estPhaseTot,
+                                    FeasPhase2N = feasPhase2N,
                                     BestEstDv = bestEst,
-                                    AnyFeasible = feas1 || feas2
+                                    AnyFeasible = feas1 || feas2 || feasPhase2N
                                 };
 
                                 if (count < MaxCandidates)
@@ -750,7 +816,7 @@ namespace VectorTrajectories.Solver
             {
                 if (c.AnyFeasible)
                 {
-                    double nBonus = c.Feas1 && (!c.Feas2 || c.EstTot1 <= c.EstTot2 + 12.0) ? 0.0 : 4.0;
+                    double nBonus = c.Feas1 && (!c.Feas2 && !c.FeasPhase2N || c.EstTot1 <= Math.Min(c.EstTot2, c.EstPhaseTot) + 12.0) ? 0.0 : 4.0;
                     return c.PassIdx * 10000.0 + c.BestEstDv + nBonus;
                 }
                 return 1e9 + c.BestEstDv * 10.0 + Math.Abs(c.AnalyticCrM) * 0.001 + c.PassIdx;
@@ -759,7 +825,7 @@ namespace VectorTrajectories.Solver
             {
                 if (c.AnyFeasible)
                 {
-                    double nBonus = c.Feas1 && (!c.Feas2 || c.EstTot1 <= c.EstTot2 + 12.0) ? -6.0 : 0.0;
+                    double nBonus = c.Feas1 && (!c.Feas2 && !c.FeasPhase2N || c.EstTot1 <= Math.Min(c.EstTot2, c.EstPhaseTot) + 12.0) ? -6.0 : 0.0;
                     return c.BestEstDv + nBonus + c.PassIdx * 0.50;
                 }
                 return 1e9 + c.BestEstDv * 10.0 + Math.Abs(c.AnalyticCrM) * 0.001 + c.PassIdx * 0.5;
@@ -837,45 +903,58 @@ namespace VectorTrajectories.Solver
                 maxBudgetDv, nomBankRad, sigmaFRad, dragBias, liftBias, missTolGo, missTolMarg,
                 out double refinedZeroNmlUT, out double rawCenterCrM);
 
-            // Path B: If MaxNodes >= 2 AND target needs plane change AND (1N failed GO OR 2N can save > 12 m/s):
-            // Use the EXACT real RK4 BurnUT (refinedZeroNmlUT) to place Node 1 at the exact 90/270 deg antinode!
-            RefinedPlan res2 = default;
+            // Path B: If MaxNodes >= 2 AND target needs crossrange correction, try BOTH:
+            //   B1. 2-Node Orbital Phasing (Node 1 Prograde/Retrograde period-shift + Node 2 Retrograde) -> 5x-10x cheaper on passes >= 1 orbit out!
+            //   B2. 2-Node Antinode Plane-Align (Node 1 Normal at 90/270 deg + Node 2 Retrograde) -> great on P#0/P#1!
+            RefinedPlan bestRes = res1;
             double maxCrMeters = Math.Max(4000.0, prof.MaxCrossrangeKm * 1000.0);
-            bool needsPlaneChange = Math.Abs(rawCenterCrM) > maxCrMeters * 0.55 || !res1.Valid || !res1.IsGo;
-            bool try2N = maxNodes >= 2 && needsPlaneChange &&
-                         (!res1.Valid || !res1.IsGo || (cand.Can2N && cand.EstTot2 < res1.TotalDv - 12.0));
+            bool needsCrossrangeFix = Math.Abs(rawCenterCrM) > maxCrMeters * 0.55 || !res1.Valid || !res1.IsGo;
 
-            if (try2N)
+            if (maxNodes >= 2 && needsCrossrangeFix)
             {
-                // Compute exact Node 1 antinode time from the RK4-refined Node 2 time!
                 double t2Base = refinedZeroNmlUT > req.CaptureUT + 50.0 ? refinedZeroNmlUT : cand.BurnUT;
-                double targetAntinodeAngle = 0.5 * Math.PI;
-                while (targetAntinodeAngle < prof.ThetaRad + 0.35)
-                    targetAntinodeAngle += Math.PI;
-                double dt12Opt = ((targetAntinodeAngle - prof.ThetaRad) / (2.0 * Math.PI)) * orb.Period;
-                double t1 = t2Base - dt12Opt;
-                if (t1 < req.CaptureUT + 50.0) t1 = req.CaptureUT + 50.0;
 
-                if (t2Base - t1 >= 50.0)
+                // B1: 2-Node Orbital Phasing (when lead time >= 0.85 orbit and phasing is cheaper or 1N failed!)
+                bool tryPhase = cand.CanPhase2N &&
+                                (!bestRes.Valid || !bestRes.IsGo || cand.EstPhaseTot < bestRes.TotalDv - 10.0);
+                if (tryPhase)
                 {
-                    double actualTheta1 = prof.ThetaRad + ((t2Base - t1) / orb.Period) * (2.0 * Math.PI);
-                    if (Math.Abs(Math.Sin(actualTheta1)) > 0.25)
+                    RefinedPlan resPhase = RefineTwoNodePhasing(
+                        req, in orb, in patch, far, invBodyRot, in prof, cand.PassIdx, cand.ProfileIdx,
+                        req.CaptureUT + 65.0, t2Base, cand.EstPhaseDv, rawCenterCrM,
+                        maxBudgetDv, nomBankRad, sigmaFRad, dragBias, liftBias, missTolGo, missTolMarg);
+                    if (resPhase.Valid && IsPlanBetter(in resPhase, in bestRes, req.SearchMode))
+                        bestRes = resPhase;
+                }
+
+                // B2: 2-Node Antinode Normal Plane-Align (if still not GO, or Normal is cheaper than Phasing/1N!)
+                bool tryNormal2N = !bestRes.Valid || !bestRes.IsGo || (cand.Can2N && cand.EstTot2 < bestRes.TotalDv - 12.0);
+                if (tryNormal2N)
+                {
+                    double targetAntinodeAngle = 0.5 * Math.PI;
+                    while (targetAntinodeAngle < prof.ThetaRad + 0.35)
+                        targetAntinodeAngle += Math.PI;
+                    double dt12Opt = ((targetAntinodeAngle - prof.ThetaRad) / (2.0 * Math.PI)) * orb.Period;
+                    double t1 = t2Base - dt12Opt;
+                    if (t1 < req.CaptureUT + 50.0) t1 = req.CaptureUT + 50.0;
+
+                    if (t2Base - t1 >= 50.0)
                     {
-                        res2 = RefineTwoNode(
-                            req, in orb, in patch, far, invBodyRot, in prof, cand.PassIdx, cand.ProfileIdx,
-                            t1, t2Base, actualTheta1, rawCenterCrM,
-                            maxBudgetDv, nomBankRad, sigmaFRad, dragBias, liftBias, missTolGo, missTolMarg);
+                        double actualTheta1 = prof.ThetaRad + ((t2Base - t1) / orb.Period) * (2.0 * Math.PI);
+                        if (Math.Abs(Math.Sin(actualTheta1)) > 0.25)
+                        {
+                            RefinedPlan res2 = RefineTwoNode(
+                                req, in orb, in patch, far, invBodyRot, in prof, cand.PassIdx, cand.ProfileIdx,
+                                t1, t2Base, actualTheta1, rawCenterCrM,
+                                maxBudgetDv, nomBankRad, sigmaFRad, dragBias, liftBias, missTolGo, missTolMarg);
+                            if (res2.Valid && IsPlanBetter(in res2, in bestRes, req.SearchMode))
+                                bestRes = res2;
+                        }
                     }
                 }
             }
 
-            if (res1.Valid && res2.Valid)
-            {
-                if (res1.IsGo != res2.IsGo) return res1.IsGo ? res1 : res2;
-                if (res1.IsGo && res2.IsGo) return (res1.TotalDv <= res2.TotalDv + 15.0) ? res1 : res2;
-                return res1.FinalTrial.TotalMissMeters <= res2.FinalTrial.TotalMissMeters ? res1 : res2;
-            }
-            return res1.Valid ? res1 : res2;
+            return bestRes;
         }
 
         /// <summary>
@@ -1296,6 +1375,225 @@ namespace VectorTrajectories.Solver
             return plan;
         }
 
+        /// <summary>
+        /// NASA 2-Node Orbital Phasing + Deorbit Solver:
+        /// - Node 1 (early T+65s): Pure Prograde/Retrograde period-shift burn (0, 0, dvPhase) that lets Earth rotate
+        ///   underneath the inertial orbit across M revolutions at 5x-10x lower dV than a brute-force Normal burn!
+        /// - Node 2 (M revolutions later on the phased orbit): Pure Retrograde deorbit burn (0, 0, -retro2Dv)
+        ///   adapted via exact vis-viva angular momentum to hit the same safe entry periapsis.
+        /// Strictly constrained to |dvPhase| + retro2Dv <= maxBudgetDv and Pe_phased > AtmoDepth + 15 km!
+        /// </summary>
+        private RefinedPlan RefineTwoNodePhasing(
+            DeorbitPlanRequest req,
+            in KeplerMath.Elements orb,
+            in OrbitalPatchSeed patch,
+            FarAeroProvider far,
+            QuatD invBodyRot,
+            in RetroProfile prof,
+            int passIdx,
+            int profileIdx,
+            double node1UT,
+            double initNode2UT,
+            double estPhaseDv,
+            double rawCenterCrM,
+            double maxBudgetDv,
+            double nomBankRad,
+            double sigmaFRad,
+            double dragBias,
+            double liftBias,
+            double missTolGo,
+            double missTolMarg)
+        {
+            double dtCoast0 = initNode2UT - node1UT;
+            if (dtCoast0 < orb.Period * 0.80) return default;
+            if (!KeplerMath.Propagate(in orb, node1UT - orb.T0, out Vector3d r1, out Vector3d v1))
+                return default;
+
+            Vector3d pro1 = v1.normalized;
+            double v1Mag = Math.Max(100.0, v1.magnitude);
+            double safePeFloor = patch.BodyRadius + patch.AtmoDepth + 16000.0;
+            double maxCrMeters = Math.Max(4000.0, prof.MaxCrossrangeKm * 1000.0);
+            double vShift = Math.Max(500.0, (2.0 * Math.PI * patch.BodyRadius) / orb.Period);
+
+            double maxPosPhase = Math.Max(0.0, maxBudgetDv * 0.60);
+            double maxNegPhase = Math.Min(maxPosPhase,
+                Math.Max(0.0, ((orb.PeriapsisRadius - safePeFloor) / Math.Max(1.0, 2.0 * orb.SemiMajorAxis)) * v1Mag * 0.92));
+            if (maxPosPhase < 3.0 && maxNegPhase < 3.0) return default;
+
+            double curPhase = Math.Max(-maxNegPhase, Math.Min(maxPosPhase, estPhaseDv));
+            if (Math.Abs(curPhase) < 2.0) curPhase = Math.Min(maxPosPhase, 15.0);
+
+            double curT2Off = 0.0;
+            double targetCr = Math.Sign(rawCenterCrM) * Math.Min(maxCrMeters * 0.35, 65000.0);
+            double bestPhase = curPhase;
+            double bestT2 = initNode2UT;
+            double bestRetro2 = prof.RetroDv;
+            KeplerMath.Elements bestOrb1 = default;
+            double bestMetric = 1e18;
+            bool hasBest = false;
+
+            double pPhase = 0.0, pT2Off = 0.0, pDr = 0.0, pCr = rawCenterCrM;
+            double measuredSlopeP = Math.Abs(curPhase) > 1.0 ? ((targetCr - rawCenterCrM) / curPhase) : 0.0;
+            double drTol = Math.Max(4000.0, patch.BodyRadius * 0.0008);
+            double crTol = Math.Max(2500.0, Math.Min(12000.0, maxCrMeters * 0.14));
+
+            for (int iter = 0; iter < 7; iter++)
+            {
+                KeplerMath.Elements orb1 = KeplerMath.ComputeElements(r1, v1 + pro1 * curPhase, node1UT, patch.GravParam);
+                if (!orb1.Valid || orb1.Eccentricity >= 0.72 || double.IsInfinity(orb1.Period) || orb1.PeriapsisRadius < safePeFloor)
+                {
+                    curPhase *= 0.5;
+                    continue;
+                }
+
+                // Exact same inertial true anomaly after M phased revolutions + downrange trim offset!
+                double curT2 = Math.Max(node1UT + 60.0, node1UT + dtCoast0 * (orb1.Period / orb.Period) + curT2Off);
+                double remBudget = maxBudgetDv - Math.Abs(curPhase);
+                if (remBudget < 5.0)
+                {
+                    curPhase *= 0.6;
+                    continue;
+                }
+
+                double retro2 = ComputeExactEntryRetroDv(in orb1, in patch, curT2, prof.EntryPeRadius, prof.RetroDv, remBudget);
+                double totDv = Math.Abs(curPhase) + retro2;
+                double mPost = ComputePostBurnMass(req.VesselMassTonnes, totDv, req.ActiveStageIspVac);
+                _tmpReq.VesselMassTonnes = mPost;
+
+                EntryPropagator.TrialResult tr = EvalDeorbitTrial(
+                    in orb1, in patch, far, in prof.Polar, curT2, -retro2, 0.0, 1.0 / Math.Max(1e-5, mPost),
+                    invBodyRot, nomBankRad, sigmaFRad, enableSTurns: false, dragBias, liftBias,
+                    forcedConstantBankSign: 0, zeroLateralLift: true);
+
+                if (!tr.Impacted || tr.SkippedOut)
+                {
+                    // Gently boost retro2 by 25 m/s if phased burn skimmed high
+                    double tryR2 = Math.Min(remBudget, retro2 + 25.0);
+                    if (tryR2 > retro2 + 2.0)
+                    {
+                        retro2 = tryR2;
+                        totDv = Math.Abs(curPhase) + retro2;
+                        mPost = ComputePostBurnMass(req.VesselMassTonnes, totDv, req.ActiveStageIspVac);
+                        _tmpReq.VesselMassTonnes = mPost;
+                        tr = EvalDeorbitTrial(
+                            in orb1, in patch, far, in prof.Polar, curT2, -retro2, 0.0, 1.0 / Math.Max(1e-5, mPost),
+                            invBodyRot, nomBankRad, sigmaFRad, enableSTurns: false, dragBias, liftBias,
+                            forcedConstantBankSign: 0, zeroLateralLift: true);
+                    }
+                    if (!tr.Impacted || tr.SkippedOut)
+                    {
+                        curPhase *= 0.5;
+                        continue;
+                    }
+                }
+
+                double dr = tr.DownrangeErrMeters;
+                double cr = tr.CrossrangeErrMeters;
+                double metric = Math.Abs(cr - targetCr) + Math.Abs(dr) * 0.15;
+
+                if (metric < bestMetric)
+                {
+                    bestMetric = metric;
+                    bestPhase = curPhase;
+                    bestT2 = curT2;
+                    bestRetro2 = retro2;
+                    bestOrb1 = orb1;
+                    hasBest = true;
+                }
+
+                if (Math.Abs(curPhase - pPhase) > 1.5)
+                {
+                    double meas = (cr - pCr) / (curPhase - pPhase);
+                    if (Math.Abs(meas) > 200.0 && Math.Abs(meas) < 250000.0)
+                        measuredSlopeP = meas;
+                }
+
+                if (Math.Abs(dr) < drTol && Math.Abs(cr - targetCr) < crTol)
+                    break;
+
+                // Update t2Offset for downrange error
+                double dtSec;
+                if (iter > 0 && Math.Abs(curT2Off - pT2Off) > 0.5 && Math.Abs(dr - pDr) > 100.0)
+                {
+                    double slT = (dr - pDr) / (curT2Off - pT2Off);
+                    dtSec = (slT > vShift * 0.20 && slT < vShift * 5.0) ? (-dr / slT) : (-dr / vShift);
+                }
+                else
+                {
+                    dtSec = -dr / vShift;
+                }
+                dtSec = Math.Max(-orb1.Period * 0.18, Math.Min(orb1.Period * 0.18, dtSec));
+                double nextT2Off = curT2Off + dtSec;
+
+                // Update phasing dV using exact measured RK4 dCR/dPhase Jacobian!
+                double nextPhase = curPhase;
+                if (Math.Abs(measuredSlopeP) > 200.0)
+                {
+                    double dP = (-(cr - targetCr) / measuredSlopeP) * 0.90;
+                    dP = Math.Max(-maxPosPhase * 0.65, Math.Min(maxPosPhase * 0.65, dP));
+                    nextPhase = Math.Max(-maxNegPhase, Math.Min(maxPosPhase, curPhase + dP));
+                }
+
+                pPhase = curPhase; pT2Off = curT2Off; pDr = dr; pCr = cr;
+                if (Math.Abs(nextT2Off - curT2Off) < 0.4 && Math.Abs(nextPhase - curPhase) < 0.4)
+                    break;
+                curT2Off = nextT2Off;
+                curPhase = nextPhase;
+            }
+
+            if (!hasBest || !bestOrb1.Valid) return default;
+
+            double absP = Math.Abs(bestPhase);
+            double finTot = absP + bestRetro2;
+            if (finTot > maxBudgetDv + 1.5) return default;
+            double finMass = ComputePostBurnMass(req.VesselMassTonnes, finTot, req.ActiveStageIspVac);
+
+            // Stage B: Full 3-DOF closed-loop FNPEG + S-turn verification!
+            RefinedPlan plan = FinalizeRefinedPlan(
+                req, in orb, in patch, far, invBodyRot, in prof,
+                passIdx: passIdx, profileIdx: profileIdx, nodeCount: 2,
+                node1UT: node1UT, node1DvNode: new Vector3d(0.0, 0.0, bestPhase), node1Dv: absP,
+                node2UT: bestT2, node2DvNode: new Vector3d(0.0, 0.0, -bestRetro2), node2Dv: bestRetro2,
+                retroDv: bestRetro2, normalDv: 0.0, totalDv: finTot, postMass: finMass,
+                deorbitOrb: in bestOrb1, deorbitUT: bestT2, deorbitProDv: -bestRetro2, deorbitNmlDv: 0.0,
+                nomBankRad: nomBankRad, dragBias: dragBias, liftBias: liftBias,
+                missTolGo: missTolGo, missTolMarg: missTolMarg);
+
+            return plan;
+        }
+
+        private static double ComputeExactEntryRetroDv(
+            in KeplerMath.Elements orb1,
+            in OrbitalPatchSeed patch,
+            double burnUT,
+            double targetPeRadius,
+            double fallbackRetroDv,
+            double maxAllowedDv)
+        {
+            if (!KeplerMath.Propagate(in orb1, burnUT - orb1.T0, out Vector3d r2, out Vector3d v2))
+                return Math.Min(maxAllowedDv, fallbackRetroDv);
+
+            double r2Mag = r2.magnitude;
+            double v2Mag = v2.magnitude;
+            double rp = Math.Max(patch.BodyRadius * 0.5, Math.Min(r2Mag - 5000.0, targetPeRadius));
+            if (r2Mag <= rp + 1000.0 || v2Mag < 10.0)
+                return Math.Min(maxAllowedDv, fallbackRetroDv);
+
+            double hMag = Vector3d.Cross(r2, v2).magnitude;
+            double cosGamma = Math.Max(0.25, Math.Min(1.0, hMag / (r2Mag * v2Mag)));
+            double ratio = (r2Mag * cosGamma) / rp;
+            double denom = ratio * ratio - 1.0;
+            if (denom <= 1e-4)
+                return Math.Min(maxAllowedDv, fallbackRetroDv);
+
+            double vPostSq = (2.0 * patch.GravParam * (1.0 / rp - 1.0 / r2Mag)) / denom;
+            if (vPostSq <= 0.0 || double.IsNaN(vPostSq))
+                return Math.Min(maxAllowedDv, fallbackRetroDv);
+
+            double need = Math.Max(5.0, v2Mag - Math.Sqrt(vPostSq));
+            return Math.Min(maxAllowedDv, need);
+        }
+
         private RefinedPlan FinalizeRefinedPlan(
             DeorbitPlanRequest req,
             in KeplerMath.Elements origOrb,
@@ -1350,8 +1648,8 @@ namespace VectorTrajectories.Solver
                 enableSTurns: true, forcedSign: 0, dragBias: dragBias, liftBias: liftBias,
                 outBuf: null, previewPts: null, previewCap: 0, out _);
 
-            bool safeG = tr.PeakG <= req.Energy.MaxGForceLimit * 1.12;
-            bool safeHeat = tr.PeakHeatNorm <= 1.05;
+            bool safeG = tr.PeakG <= req.Energy.MaxGForceLimit * 1.15;
+            bool safeHeat = tr.PeakHeatNorm <= 1.35;
             bool goodCorr = fnpeg.CorridorMarginPct >= 8.0 && fnpeg.CorridorMarginPct <= 92.0;
             bool isGo = tr.Impacted && !tr.SkippedOut && tr.TotalMissMeters <= missTolGo && safeG && safeHeat && goodCorr;
             bool isMarg = !isGo && tr.Impacted && !tr.SkippedOut && tr.TotalMissMeters <= missTolMarg;
@@ -1442,7 +1740,7 @@ namespace VectorTrajectories.Solver
             _tmpReq.TargetBodyLocalPos = req.TargetBodyLocalPos;
             _tmpReq.Energy = req.Energy;
             _tmpReq.Energy.Enabled = true;
-            _tmpReq.StockAeroSignature = 0;
+            _tmpReq.StockAeroSignature = req.StockAeroSignature;
         }
 
         private EntryPropagator.TrialResult EvalDeorbitTrial(
@@ -1553,10 +1851,12 @@ namespace VectorTrajectories.Solver
             double flightSec,
             out double downrangeRad,
             out double crossrangeMeters,
+            out double crRatePerSec,
             out bool frontHemisphere)
         {
             downrangeRad = 0.0;
             crossrangeMeters = 1e9;
+            crRatePerSec = 0.0;
             frontHemisphere = false;
 
             if (!KeplerMath.Propagate(in orb, burnUT - orb.T0, out Vector3d rB, out Vector3d vB))
@@ -1584,6 +1884,12 @@ namespace VectorTrajectories.Solver
 
             downrangeRad = Math.Atan2(Vector3d.Dot(tgtUnit, vLoc), dotUp);
             crossrangeMeters = patch.BodyRadius * Math.Asin(Math.Max(-1.0, Math.Min(1.0, Vector3d.Dot(tgtUnit, left))));
+
+            // Exact 3D sensitivity d(finCr)/d(tArrival) for NASA Orbital Phasing:
+            // Arriving dt later shifts pLoc by -Cross(omegaLocal, pLoc)*dt -> shifts finCr = R*Dot(tgt, left)
+            // by -R * Dot(Cross(omegaLocal, tgtUnit), left) (exact to first order near tgt ~ pLoc!).
+            Vector3d omegaLocal = QuatD.Rotate(invBodyRot, patch.BodyAngularVel);
+            crRatePerSec = patch.BodyRadius * Vector3d.Dot(Vector3d.Cross(omegaLocal, pLoc), left);
         }
 
         private void BuildReachableFootprint(

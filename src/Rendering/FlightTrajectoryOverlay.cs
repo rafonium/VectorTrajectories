@@ -135,8 +135,8 @@ namespace VectorTrajectories.Rendering
             Vector3d activeThr = _termOverlay.ActiveEndB ? rwyB : rwyA;
             Vector3d farEnd = _termOverlay.ActiveEndB ? rwyA : rwyB;
 
-            // Skip drawing in Flight camera if > 65 km away (keeps view crisp in orbit)
-            if ((_vessel.GetWorldPos3D() - activeThr).sqrMagnitude > 65000.0 * 65000.0) return;
+            // Skip drawing in Flight camera if > 95 km away (lets pilot see the 10 km Sky Gate clearly on descent!)
+            if ((_vessel.GetWorldPos3D() - activeThr).sqrMagnitude > 95000.0 * 95000.0) return;
 
             Vector3d up = (activeThr - body.position).normalized;
             Vector3d rwyVec = farEnd - activeThr;
@@ -178,7 +178,29 @@ namespace VectorTrajectories.Rendering
                 EmitLine(gp + rOff, gp + rOff + uOff);
             }
 
-            // 3. 3D HAC Cylinder Ring at FAF altitude (amber, 36 segments) + WP1 entry vertical guide
+            // 2b. 3D Imaginary Runway Line + +/-1 km Sky Gate Portal at Safe Altitude (10 km RSS / 5 km Kerbin)
+            double skyGateAlt = body.atmosphere ? Math.Max(4200.0, Math.Min(10000.0, body.atmosphereDepth * 0.0715)) : 5000.0;
+            double thrAlt = _termOverlay.ActiveEndB ? _termOverlay.RwyEndAlt : _termOverlay.RwyStartAlt;
+            Vector3d skyGatePos = body.GetWorldSurfacePosition(_termOverlay.FafLat, _termOverlay.FafLon, thrAlt + skyGateAlt);
+            Vector3d gateUp = (skyGatePos - body.position).normalized;
+            Vector3d gateRight = Vector3d.Cross(gateUp, rwyFwd).normalized;
+            Vector3d gateW = gateRight * 1000.0; // exact +/-1 km lateral capture window!
+            Vector3d gateH = gateUp * 450.0;
+
+            // Glowing +/-1 km Sky Gate rectangular frame + center vertical axis down to FAF
+            GL.Color(new Color(0.220f, 0.741f, 0.973f, 0.95f));
+            EmitLine(skyGatePos - gateW - gateH, skyGatePos + gateW - gateH);
+            EmitLine(skyGatePos - gateW + gateH, skyGatePos + gateW + gateH);
+            EmitLine(skyGatePos - gateW - gateH, skyGatePos - gateW + gateH);
+            EmitLine(skyGatePos + gateW - gateH, skyGatePos + gateW + gateH);
+
+            // Extended Imaginary Runway Line running uprange through the Sky Gate (+/-1 km corridor guide)
+            Color extCol = new Color(0.220f, 0.741f, 0.973f, 0.50f);
+            GL.Color(extCol);
+            EmitLine(fafPos, skyGatePos);
+            EmitLine(skyGatePos, skyGatePos - rwyFwd * 16000.0);
+
+            // 3. 3D Shrinking Alignment Cone Rings (amber bottom ring at FAF + subtle upper cone ring!)
             Vector3d hacCtr = body.GetWorldSurfacePosition(_termOverlay.HacCenterLat, _termOverlay.HacCenterLon, _termOverlay.FafAlt);
             Vector3d hUp = (hacCtr - body.position).normalized;
             Vector3d bUp = body.transform.up;
@@ -199,9 +221,18 @@ namespace VectorTrajectories.Rendering
                 prevPt = curPt;
             }
 
-            Vector3d wp1Pos = body.GetWorldSurfacePosition(_termOverlay.Wp1Lat, _termOverlay.Wp1Lon, _termOverlay.Wp1Alt);
-            GL.Color(gsCol);
-            EmitLine(wp1Pos - hUp * 250.0, wp1Pos + hUp * 250.0);
+            // Subtle upper Alignment Cone ring at Sky Gate altitude (shows 3D funnel clearly!)
+            double upperR = r + Math.Max(0.0, (thrAlt + skyGateAlt) - _termOverlay.FafAlt) * 0.20;
+            Vector3d hacTopCtr = body.GetWorldSurfacePosition(_termOverlay.HacCenterLat, _termOverlay.HacCenterLon, thrAlt + skyGateAlt);
+            GL.Color(new Color(0.961f, 0.620f, 0.043f, 0.35f));
+            Vector3d prevTop = hacTopCtr + hN * upperR;
+            for (int i = 1; i <= segs; i++)
+            {
+                double ang = (2.0 * Math.PI * i) / segs;
+                Vector3d curTop = hacTopCtr + (hN * Math.Cos(ang) + hE * Math.Sin(ang)) * upperR;
+                EmitLine(prevTop, curTop);
+                prevTop = curTop;
+            }
         }
 
         private static void EmitLine(Vector3d a, Vector3d b)

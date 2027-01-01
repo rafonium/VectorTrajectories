@@ -270,6 +270,7 @@ namespace VectorTrajectories.Solver
             outBuf.Reset();
             outBuf.SolveSeq = ++_solveCounter;
             outBuf.CaptureUT = req.CaptureUT;
+            req.StockData?.EnsureExactTableBaked();
             bool hasFlaps = req.StockData != null && req.StockData.HasFlapWings;
             bool exactStock = req.StockData != null && req.StockData.HasExactTable;
             outBuf.AeroModelName = req.UseFar
@@ -904,6 +905,7 @@ namespace VectorTrajectories.Solver
             dst.UseFar = src.UseFar;
             dst.FarOffMainThread = src.FarOffMainThread;
             dst.StockData = src.StockData;
+            dst.StockAeroSignature = src.StockAeroSignature;
         }
     }
 }

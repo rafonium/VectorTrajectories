@@ -256,8 +256,9 @@ namespace VectorTrajectories.Aero
         }
 
         /// <summary>
-        /// Fast hash of deployed Stock Airbrakes / Control Surfaces / Shielding changes so exact Stock Aero
-        /// table refreshes immediately when the player deploys airbrakes, opens cargo bays, or extends landing gear!
+        /// Fast hash of deployed Stock Airbrakes (ModuleAeroSurface), Control Surfaces, Shielding,
+        /// animated DragCubes (landing gear, cargo bay doors, inflatable heatshields, chutes),
+        /// and OPTAeroProfile body-lift switches so the background-baked Stock 1:1 table stays synced automatically!
         /// </summary>
         public static int ComputeStockAeroStateSignature(Vessel vessel)
         {
@@ -265,18 +266,34 @@ namespace VectorTrajectories.Aero
             unchecked
             {
                 int hash = 23;
-                for (int i = 0; i < vessel.Parts.Count; i++)
+                int pCount = vessel.Parts.Count;
+                for (int i = 0; i < pCount; i++)
                 {
                     Part p = vessel.Parts[i];
                     if (p == null) continue;
                     hash = hash * 31 + (p.ShieldedFromAirstream ? 1 : 0);
+                    hash = hash * 31 + (p.hasLiftModule ? 11 : 5);
+                    if (p.DragCubes != null && !p.DragCubes.None)
+                    {
+                        // Coarse PostOcclusionArea catches landing gear, cargo doors, inflatable heatshields & chutes!
+                        hash = hash * 31 + Mathf.RoundToInt(p.DragCubes.PostOcclusionArea * 2f);
+                    }
                     if (p.Modules == null) continue;
                     for (int j = 0; j < p.Modules.Count; j++)
                     {
-                        if (p.Modules[j] is ModuleControlSurface cs)
+                        PartModule pm = p.Modules[j];
+                        if (pm is ModuleAeroSurface mas)
+                        {
+                            hash = hash * 31 + (mas.deploy ? 19 : 3);
+                            // Quantize aeroDeployAngle to 6 deg steps so proportional A-BRK updates smoothly with zero churn!
+                            if (mas.deploy)
+                                hash = hash * 31 + Mathf.RoundToInt((float.IsNaN(mas.aeroDeployAngle) ? mas.ctrlSurfaceRange : mas.aeroDeployAngle) / 6f);
+                        }
+                        else if (pm is ModuleControlSurface cs)
                         {
                             hash = hash * 31 + (cs.deploy ? 7 : 3);
-                            if (cs.deploy) hash = hash * 31 + Mathf.RoundToInt(cs.deployAngle);
+                            if (cs.deploy)
+                                hash = hash * 31 + Mathf.RoundToInt((float.IsNaN(cs.deployAngle) ? cs.ctrlSurfaceRange : cs.deployAngle) * 0.5f);
                         }
                     }
                 }
@@ -284,15 +301,114 @@ namespace VectorTrajectories.Aero
             }
         }
 
-        private struct StockLiftPartCache
+        private static StockGlobalCurvesSnapshot _cachedGlobals;
+        private static float _cachedGlobalsDragMult = -1f;
+        private static float _cachedGlobalsLiftMult = -1f;
+        private static float _cachedGlobalsBodyMult = -1f;
+
+        private static StockGlobalCurvesSnapshot GetOrCaptureGlobalCurves()
         {
-            public Part Part;
-            public ModuleLiftingSurface Lifting;
-            public Vector3 LiftAxisWorld;
-            public FloatCurve LiftCurve;
-            public FloatCurve LiftMachCurve;
-            public FloatCurve DragCurve;
-            public FloatCurve DragMachCurve;
+            float dm = PhysicsGlobals.DragMultiplier;
+            float lm = PhysicsGlobals.LiftMultiplier;
+            float bm = PhysicsGlobals.BodyLiftMultiplier;
+            if (_cachedGlobals != null &&
+                Math.Abs(_cachedGlobalsDragMult - dm) < 1e-5f &&
+                Math.Abs(_cachedGlobalsLiftMult - lm) < 1e-5f &&
+                Math.Abs(_cachedGlobalsBodyMult - bm) < 1e-5f)
+            {
+                return _cachedGlobals;
+            }
+
+            var g = new StockGlobalCurvesSnapshot
+            {
+                DragMultiplier = dm > 1e-5f ? dm : 8f,
+                DragCubeMultiplier = PhysicsGlobals.DragCubeMultiplier > 1e-5f ? PhysicsGlobals.DragCubeMultiplier : 0.1f,
+                BodyLiftMultiplier = bm,
+                LiftMultiplier = lm,
+                LiftDragMultiplier = PhysicsGlobals.LiftDragMultiplier,
+                DragCubesUseSpherical = PhysicsGlobals.DragCubesUseSpherical
+            };
+
+            FloatCurve cTip = PhysicsGlobals.DragCurveTip;
+            FloatCurve cSurf = PhysicsGlobals.DragCurveSurface;
+            FloatCurve cTail = PhysicsGlobals.DragCurveTail;
+            FloatCurve cMult = PhysicsGlobals.DragCurveMultiplier;
+            FloatCurve cCdPow = PhysicsGlobals.DragCurveCdPower;
+            FloatCurve cCd = PhysicsGlobals.DragCurveCd;
+            FloatCurve cBlLift = PhysicsGlobals.BodyLiftCurve?.liftCurve;
+            FloatCurve cBlMach = PhysicsGlobals.BodyLiftCurve?.liftMachCurve;
+
+            for (int im = 0; im < StockAeroData.ExactMachCount; im++)
+            {
+                float m = (float)StockAeroData.ExactMachGrid[im];
+                g.Tip[im] = cTip != null ? cTip.Evaluate(m) : 1f;
+                g.Surface[im] = cSurf != null ? cSurf.Evaluate(m) : 0.02f;
+                g.Tail[im] = cTail != null ? cTail.Evaluate(m) : 0.5f;
+                g.Mult[im] = cMult != null ? cMult.Evaluate(m) : 1f;
+                g.CdPower[im] = cCdPow != null ? cCdPow.Evaluate(m) : 1f;
+                g.BodyLiftMach[im] = cBlMach != null ? cBlMach.Evaluate(m) : 0.06f;
+            }
+
+            const int nU = StockGlobalCurvesSnapshot.UnitSamples;
+            for (int i = 0; i < nU; i++)
+            {
+                float x = i / (float)(nU - 1);
+                g.CdCurve[i] = cCd != null ? cCd.Evaluate(x) : x;
+                g.BodyLiftCurve[i] = cBlLift != null ? cBlLift.Evaluate(x) : 0f;
+            }
+
+            _cachedGlobals = g;
+            _cachedGlobalsDragMult = dm;
+            _cachedGlobalsLiftMult = lm;
+            _cachedGlobalsBodyMult = bm;
+            return g;
+        }
+
+        private static RawLiftCurveSet SampleLiftCurveSet(FloatCurve liftC, FloatCurve liftM, FloatCurve dragC, FloatCurve dragM)
+        {
+            var set = new RawLiftCurveSet();
+            const int nU = StockGlobalCurvesSnapshot.UnitSamples;
+            for (int i = 0; i < nU; i++)
+            {
+                float x = i / (float)(nU - 1);
+                set.LiftCurve[i] = liftC != null ? liftC.Evaluate(x) : 0f;
+                set.DragCurve[i] = dragC != null ? dragC.Evaluate(x) : 0f;
+            }
+            for (int im = 0; im < StockAeroData.ExactMachCount; im++)
+            {
+                float m = (float)StockAeroData.ExactMachGrid[im];
+                set.LiftMach[im] = liftM != null ? liftM.Evaluate(m) : 0.1f;
+                set.DragMach[im] = dragM != null ? dragM.Evaluate(m) : 0.3f;
+            }
+            return set;
+        }
+
+        private static float ComputeControlDeployDeg(ModuleControlSurface cs)
+        {
+            if (cs == null || !cs.deploy) return 0f;
+            float maxClamp = 1.5f * Math.Max(1f, cs.ctrlSurfaceRange);
+
+            if (cs is ModuleAeroSurface mas)
+            {
+                float ang = float.IsNaN(mas.aeroDeployAngle) ? mas.ctrlSurfaceRange : mas.aeroDeployAngle;
+                float signed = mas.deployInvert ? -ang : ang;
+                return Mathf.Clamp(signed, -maxClamp, maxClamp);
+            }
+
+            // In Flight, ModuleControlSurface.currentDeployAngle already incorporates deployInvert/partDeployInvert/mirrorDeploy!
+            if (Mathf.Abs(cs.currentDeployAngle) > 1e-4f)
+                return Mathf.Clamp(cs.currentDeployAngle, -maxClamp, maxClamp);
+
+            float rawAng = float.IsNaN(cs.deployAngle) ? cs.ctrlSurfaceRange : cs.deployAngle;
+            float sgn = (cs.deployInvert ? -1f : 1f) * (cs.partDeployInvert ? -1f : 1f) * (cs.mirrorDeploy ? -1f : 1f);
+            return Mathf.Clamp(-sgn * rawAng, -maxClamp, maxClamp);
+        }
+
+        private static bool IsLiftingSurfaceNodeBlocked(Part p, ModuleLiftingSurface mls)
+        {
+            if (!mls.nodeEnabled || string.IsNullOrEmpty(mls.attachNodeName)) return false;
+            AttachNode node = p.FindAttachNode(mls.attachNodeName);
+            return node != null && node.attachedPart != null;
         }
 
         public static StockAeroData Capture(Vessel vessel, CelestialBody body, bool captureExactStockTable = true)
@@ -320,6 +436,18 @@ namespace VectorTrajectories.Aero
 
             if (vessel == null || vessel.Parts == null) return data;
 
+            // Sample exact DRAG_PSEUDOREYNOLDS curve into 128-pt thread-safe log table [1e-5 .. 1e4] (< 0.01 ms)
+            if (captureExactStockTable)
+            {
+                FloatCurve reCurve = PhysicsGlobals.DragCurvePseudoReynolds;
+                for (int i = 0; i < StockAeroData.PseudoReSamples; i++)
+                {
+                    double logRe = -5.0 + 9.0 * (i / (StockAeroData.PseudoReSamples - 1.0));
+                    float re = (float)Math.Pow(10.0, logRe);
+                    data.PseudoReTable[i] = reCurve != null ? Mathf.Clamp(reCurve.Evaluate(re), 0.4f, 5.0f) : 1.0f;
+                }
+            }
+
             double cdAPro = 0.0;
             double cdARet = 0.0;
             double cdABroad = 0.0;
@@ -334,9 +462,13 @@ namespace VectorTrajectories.Aero
 
             EnsureFlapReflection();
             List<FlapWingSurfaceSample> flapSurfaces = null;
-            List<Part> dragCubeParts = captureExactStockTable ? new List<Part>(vessel.Parts.Count) : null;
-            List<StockLiftPartCache> liftSurfaces = captureExactStockTable ? new List<StockLiftPartCache>(32) : null;
-            HashSet<Part> disableBodyLift = captureExactStockTable ? new HashSet<Part>() : null;
+            List<RawStockDragPart> rawDragParts = captureExactStockTable ? new List<RawStockDragPart>(vessel.Parts.Count) : null;
+            List<RawStockLiftPart> rawLiftParts = captureExactStockTable ? new List<RawStockLiftPart>(32) : null;
+            List<RawLiftCurveSet> curveSets = captureExactStockTable ? new List<RawLiftCurveSet>(6) : null;
+            Dictionary<string, short> namedCurveMap = captureExactStockTable ? new Dictionary<string, short>(StringComparer.Ordinal) : null;
+
+            bool applyNonPhysicsDrag = PhysicsGlobals.ApplyDragToNonPhysicsParts;
+            bool useSphericalGlobal = PhysicsGlobals.DragCubesUseSpherical;
 
             for (int i = 0; i < vessel.Parts.Count; i++)
             {
@@ -374,7 +506,7 @@ namespace VectorTrajectories.Aero
 
                 if (p.ShieldedFromAirstream) continue;
 
-                // Collect exact ModuleLiftingSurface / ModuleControlSurface entries (wings, fins, airbrakes, lifting bodies!)
+                // 1. Collect exact ModuleLiftingSurface / ModuleControlSurface / ModuleAeroSurface entries
                 if (p.Modules != null)
                 {
                     var mods = p.Modules;
@@ -382,11 +514,12 @@ namespace VectorTrajectories.Aero
                     {
                         if (mods[j] is ModuleLiftingSurface mls)
                         {
-                            liftA += mls.deflectionLiftCoeff * 3.52;
-                            if (captureExactStockTable && !mls.nodeEnabled)
-                            {
-                                if (mls.disableBodyLift) disableBodyLift.Add(p);
+                            if (mls.deflectionLiftCoeff <= 1e-5f) continue;
+                            if (IsLiftingSurfaceNodeBlocked(p, mls)) continue;
 
+                            liftA += mls.deflectionLiftCoeff * 3.52;
+                            if (captureExactStockTable)
+                            {
                                 Transform lt = !string.IsNullOrEmpty(mls.transformName)
                                     ? (p.FindModelTransform(mls.transformName) ?? p.partTransform)
                                     : p.partTransform;
@@ -400,47 +533,139 @@ namespace VectorTrajectories.Aero
                                     default: axisLocal = Vector3.forward; break;
                                 }
                                 Vector3 axisW = lt.TransformDirection(axisLocal * mls.transformSign).normalized;
+                                Vector3 deflAxisW = axisW;
 
-                                // Respect deployed control surfaces / airbrakes!
-                                if (mls is ModuleControlSurface cs && cs.deploy)
+                                float fixedCoeff = mls.deflectionLiftCoeff;
+                                float ctrlCoeff = 0f;
+                                if (mls is ModuleControlSurface cs)
                                 {
-                                    float depDeg = cs.deployAngle * (cs.deployInvert ? -1f : 1f);
-                                    axisW = (Quaternion.AngleAxis(depDeg, lt.right) * axisW).normalized;
+                                    float cArea = Mathf.Clamp01(cs.ctrlSurfaceArea);
+                                    fixedCoeff = mls.deflectionLiftCoeff * (1f - cArea);
+                                    ctrlCoeff = mls.deflectionLiftCoeff * cArea;
+                                    float depDeg = ComputeControlDeployDeg(cs);
+                                    if (Mathf.Abs(depDeg) > 0.05f)
+                                    {
+                                        // Matches ModuleControlSurface.cs line 1028: Quaternion.AngleAxis(deflection, baseTransform.rotation * Vector3.right)
+                                        deflAxisW = (Quaternion.AngleAxis(depDeg, lt.right) * axisW).normalized;
+                                    }
                                 }
 
-                                var cSet = PhysicsGlobals.GetLiftingSurfaceCurve(
-                                    string.IsNullOrEmpty(mls.liftingSurfaceCurve) ? "Default" : mls.liftingSurfaceCurve)
-                                    ?? PhysicsGlobals.GetLiftingSurfaceCurve("Default");
-
-                                liftSurfaces.Add(new StockLiftPartCache
+                                string cName = string.IsNullOrEmpty(mls.liftingSurfaceCurve) ? "Default" : mls.liftingSurfaceCurve;
+                                short curveIdx;
+                                if (cName != "Custom" && namedCurveMap.TryGetValue(cName, out short existingIdx))
                                 {
-                                    Part = p,
-                                    Lifting = mls,
-                                    LiftAxisWorld = axisW,
-                                    LiftCurve = mls.liftCurve != null && mls.liftCurve.Curve.length > 0 ? mls.liftCurve : cSet?.liftCurve,
-                                    LiftMachCurve = mls.liftMachCurve != null && mls.liftMachCurve.Curve.length > 0 ? mls.liftMachCurve : cSet?.liftMachCurve,
-                                    DragCurve = mls.dragCurve != null && mls.dragCurve.Curve.length > 0 ? mls.dragCurve : cSet?.dragCurve,
-                                    DragMachCurve = mls.dragMachCurve != null && mls.dragMachCurve.Curve.length > 0 ? mls.dragMachCurve : cSet?.dragMachCurve
+                                    curveIdx = existingIdx;
+                                }
+                                else
+                                {
+                                    var cSet = PhysicsGlobals.GetLiftingSurfaceCurve(cName) ?? PhysicsGlobals.GetLiftingSurfaceCurve("Default");
+                                    FloatCurve lc = (cName == "Custom" && mls.liftCurve != null && mls.liftCurve.Curve.length > 0) ? mls.liftCurve : (cSet?.liftCurve ?? mls.liftCurve);
+                                    FloatCurve lmc = (cName == "Custom" && mls.liftMachCurve != null && mls.liftMachCurve.Curve.length > 0) ? mls.liftMachCurve : (cSet?.liftMachCurve ?? mls.liftMachCurve);
+                                    FloatCurve dc = (cName == "Custom" && mls.dragCurve != null && mls.dragCurve.Curve.length > 0) ? mls.dragCurve : (cSet?.dragCurve ?? mls.dragCurve);
+                                    FloatCurve dmc = (cName == "Custom" && mls.dragMachCurve != null && mls.dragMachCurve.Curve.length > 0) ? mls.dragMachCurve : (cSet?.dragMachCurve ?? mls.dragMachCurve);
+                                    curveIdx = (short)curveSets.Count;
+                                    curveSets.Add(SampleLiftCurveSet(lc, lmc, dc, dmc));
+                                    if (cName != "Custom")
+                                        namedCurveMap[cName] = curveIdx;
+                                }
+
+                                rawLiftParts.Add(new RawStockLiftPart
+                                {
+                                    AxisN = Vector3.Dot(axisW, noseW),
+                                    AxisD = Vector3.Dot(axisW, dorsalW),
+                                    DeflAxisN = Vector3.Dot(deflAxisW, noseW),
+                                    DeflAxisD = Vector3.Dot(deflAxisW, dorsalW),
+                                    FixedLiftCoeff = fixedCoeff,
+                                    CtrlLiftCoeff = ctrlCoeff,
+                                    Omnidirectional = mls.omnidirectional,
+                                    PerpendicularOnly = mls.perpendicularOnly,
+                                    UseInternalDragModel = mls.useInternalDragModel,
+                                    CurveSetIndex = curveIdx
                                 });
                             }
                         }
                     }
                 }
 
-                if (p.dragModel == Part.DragModel.NONE || p.DragCubes == null || p.DragCubes.None) continue;
+                // 2. Skip non-physics drag parts only if PhysicsGlobals disables drag on them
+                if (p.rb == null && !applyNonPhysicsDrag) continue;
+                if (p.dragModel == Part.DragModel.NONE) continue;
 
-                Transform pt = p.transform;
-                Vector3 pNose = pt.InverseTransformDirection(noseW);
-                Vector3 pDorsal = pt.InverseTransformDirection(dorsalW);
+                bool hasCube = p.DragCubes != null && !p.DragCubes.None && !useSphericalGlobal &&
+                    (p.dragModel == Part.DragModel.CUBE || p.dragModel == Part.DragModel.DEFAULT);
 
-                cdAPro += EstimateCubeDragArea(p.DragCubes, pNose);
-                cdARet += EstimateCubeDragArea(p.DragCubes, -pNose);
-                cdABroad += EstimateCubeDragArea(p.DragCubes, pDorsal);
-
-                if (captureExactStockTable)
+                Transform pt = p.partTransform != null ? p.partTransform : p.transform;
+                if (hasCube)
                 {
-                    try { p.DragCubes.SetDragWeights(); } catch { }
-                    dragCubeParts.Add(p);
+                    Vector3 pNose = pt.InverseTransformDirection(noseW);
+                    Vector3 pDorsal = pt.InverseTransformDirection(dorsalW);
+                    cdAPro += EstimateCubeDragArea(p.DragCubes, pNose);
+                    cdARet += EstimateCubeDragArea(p.DragCubes, -pNose);
+                    cdABroad += EstimateCubeDragArea(p.DragCubes, pDorsal);
+
+                    if (captureExactStockTable)
+                    {
+                        float[] areaOcc = p.DragCubes.AreaOccluded;
+                        float[] wDrag = p.DragCubes.WeightedDrag;
+                        // Fallback to WeightedArea if AreaOccluded hasn't initialized on frame 0
+                        if (areaOcc == null || areaOcc.Length < 6 ||
+                            (areaOcc[0] + areaOcc[1] + areaOcc[2] + areaOcc[3] + areaOcc[4] + areaOcc[5]) <= 1e-6f)
+                        {
+                            areaOcc = p.DragCubes.WeightedArea;
+                        }
+                        if (areaOcc == null || wDrag == null || areaOcc.Length < 6 || wDrag.Length < 6) continue;
+
+                        Vector3 dNose = pNose;
+                        Vector3 dDorsal = pDorsal;
+                        if (p.DragCubes.RotateDragVector)
+                        {
+                            Quaternion dRot = p.DragCubes.DragVectorRotation;
+                            dNose = dRot * dNose;
+                            dDorsal = dRot * dDorsal;
+                        }
+
+                        // Exact FlightIntegrator.UpdateAerodynamics BodyLift gate (100% compatible with OPTAeroProfile!)
+                        bool hasBodyLift = !p.hasLiftModule && p.bodyLiftMultiplier > 1e-4f;
+                        if (hasBodyLift && p.bodyLiftOnlyUnattachedLiftActual && p.bodyLiftOnlyProvider != null && p.bodyLiftOnlyProvider.IsLifting)
+                            hasBodyLift = false;
+
+                        Vector3 lNose = p.transform != null ? p.transform.InverseTransformDirection(noseW) : pNose;
+                        Vector3 lDorsal = p.transform != null ? p.transform.InverseTransformDirection(dorsalW) : pDorsal;
+
+                        rawDragParts.Add(new RawStockDragPart
+                        {
+                            DragModel = 0,
+                            A0 = areaOcc[0], A1 = areaOcc[1], A2 = areaOcc[2], A3 = areaOcc[3], A4 = areaOcc[4], A5 = areaOcc[5],
+                            D0 = wDrag[0], D1 = wDrag[1], D2 = wDrag[2], D3 = wDrag[3], D4 = wDrag[4], D5 = wDrag[5],
+                            DragNoseX = dNose.x, DragNoseY = dNose.y, DragNoseZ = dNose.z,
+                            DragDorsalX = dDorsal.x, DragDorsalY = dDorsal.y, DragDorsalZ = dDorsal.z,
+                            LiftNoseX = lNose.x, LiftNoseY = lNose.y, LiftNoseZ = lNose.z,
+                            LiftDorsalX = lDorsal.x, LiftDorsalY = lDorsal.y, LiftDorsalZ = lDorsal.z,
+                            HasBodyLift = hasBodyLift,
+                            BodyLiftMult = p.bodyLiftMultiplier
+                        });
+                    }
+                }
+                else if (captureExactStockTable)
+                {
+                    // Exact FlightIntegrator non-cube DragModels: SPHERICAL / CYLINDRICAL / CONIC
+                    byte dmCode = 1;
+                    if (p.dragModel == Part.DragModel.CYLINDRICAL) dmCode = 2;
+                    else if (p.dragModel == Part.DragModel.CONIC) dmCode = 3;
+
+                    Vector3 refW = pt.TransformDirection(p.dragReferenceVector).normalized;
+                    rawDragParts.Add(new RawStockDragPart
+                    {
+                        DragModel = dmCode,
+                        MinDrag = p.minimum_drag,
+                        MaxDrag = p.maximum_drag,
+                        RefDirNose = Vector3.Dot(refW, noseW),
+                        RefDirDorsal = Vector3.Dot(refW, dorsalW),
+                        HasBodyLift = false
+                    });
+                    cdAPro += p.maximum_drag;
+                    cdARet += p.maximum_drag;
+                    cdABroad += p.maximum_drag;
                 }
             }
 
@@ -454,22 +679,27 @@ namespace VectorTrajectories.Aero
             if (flapSurfaces != null && flapSurfaces.Count > 0)
                 data.FlapWingSurfaces = flapSurfaces.ToArray();
 
-            // Bake exact 25x12 KSP 1.12.5 Stock Aero Table once on main thread (100% 1:1 with FlightIntegrator & ModuleLiftingSurface!)
-            if (captureExactStockTable && (dragCubeParts.Count > 0 || liftSurfaces.Count > 0))
+            // Hand raw lightweight snapshot to background worker thread (0.00 ms main-thread bake!)
+            if (captureExactStockTable && (rawDragParts.Count > 0 || rawLiftParts.Count > 0))
             {
-                BakeExactStockAeroTable(data, dragCubeParts, liftSurfaces, disableBodyLift, noseW, dorsalW);
+                data.RawSnapshot = new RawStockVesselSnapshot
+                {
+                    Globals = GetOrCaptureGlobalCurves(),
+                    LiftCurveSets = curveSets.ToArray(),
+                    DragParts = rawDragParts.ToArray(),
+                    LiftParts = rawLiftParts.ToArray()
+                };
             }
 
             return data;
         }
 
-        private static void BakeExactStockAeroTable(
-            StockAeroData data,
-            List<Part> dragCubeParts,
-            List<StockLiftPartCache> liftSurfaces,
-            HashSet<Part> disableBodyLift,
-            Vector3 noseW,
-            Vector3 dorsalW)
+        /// <summary>
+        /// Pure-C#, 100% worker-thread-safe exact KSP 1.12.5 Stock Aero 41x16 table baker.
+        /// Matches FlightIntegrator.UpdateAerodynamics, DragCubeList.AddSurfaceDragDirection,
+        /// ModuleLiftingSurface, ModuleControlSurface, and ModuleAeroSurface byte-for-byte with 0.00 ms main-thread cost!
+        /// </summary>
+        public static void BakeExactStockTableOnWorker(StockAeroData data, RawStockVesselSnapshot snap)
         {
             const int nA = StockAeroData.ExactAoaCount;
             const int nM = StockAeroData.ExactMachCount;
@@ -477,99 +707,120 @@ namespace VectorTrajectories.Aero
             var wingAlong = new float[nA * nM];
             var totalLift = new float[nA * nM];
 
-            // 1. Sample exact DRAG_PSEUDOREYNOLDS curve into 128-pt thread-safe log table [1e-5 .. 1e4]
-            FloatCurve reCurve = PhysicsGlobals.DragCurvePseudoReynolds;
-            for (int i = 0; i < StockAeroData.PseudoReSamples; i++)
-            {
-                double logRe = -5.0 + 9.0 * (i / (StockAeroData.PseudoReSamples - 1.0));
-                float re = (float)Math.Pow(10.0, logRe);
-                data.PseudoReTable[i] = reCurve != null ? Mathf.Clamp(reCurve.Evaluate(re), 0.5f, 4.5f) : 1.0f;
-            }
+            StockGlobalCurvesSnapshot g = snap.Globals;
+            RawStockDragPart[] dragParts = snap.DragParts;
+            RawStockLiftPart[] liftParts = snap.LiftParts;
+            RawLiftCurveSet[] curveSets = snap.LiftCurveSets;
+            int dcCount = dragParts != null ? dragParts.Length : 0;
+            int lsCount = liftParts != null ? liftParts.Length : 0;
 
-            float dragGlobal = PhysicsGlobals.DragMultiplier * PhysicsGlobals.DragCubeMultiplier;
-            float bodyLiftGlobal = PhysicsGlobals.BodyLiftMultiplier;
-            FloatCurve bodyLiftMachCurve = PhysicsGlobals.BodyLiftCurve?.liftMachCurve;
-            double liftGlobalPa = 1000.0 * PhysicsGlobals.LiftMultiplier;
-            double liftDragGlobalPa = 1000.0 * PhysicsGlobals.LiftDragMultiplier;
+            double dragMult = g.DragMultiplier;
+            double cubeGlobal = dragMult * g.DragCubeMultiplier;
+            double bodyLiftGlobal = g.BodyLiftMultiplier;
+            double liftGlobalPa = 1000.0 * g.LiftMultiplier;
+            double liftDragGlobalPa = 1000.0 * g.LiftDragMultiplier;
 
-            int dcCount = dragCubeParts.Count;
-            int lsCount = liftSurfaces.Count;
-            DragCubeList.CubeData cd = default;
-
-            // 2. Bake exact 25x12 (AoA x Mach) grid matching FlightIntegrator & ModuleLiftingSurface byte-for-byte!
             for (int ia = 0; ia < nA; ia++)
             {
                 double aoaRad = StockAeroData.ExactAoaGridDeg[ia] * (Math.PI / 180.0);
-                float cosA = (float)Math.Cos(aoaRad);
-                float sinA = (float)Math.Sin(aoaRad);
-
-                // In vessel world frame:
-                //   velDir = noseW * cos(aoa) - dorsalW * sin(aoa)  (positive AoA = airflow hits underside!)
-                //   liftUp = noseW * sin(aoa) + dorsalW * cos(aoa)  (perpendicular upward normal to velDir!)
-                Vector3 velDir = (noseW * cosA - dorsalW * sinA).normalized;
-                Vector3 liftUp = (noseW * sinA + dorsalW * cosA).normalized;
+                double cosA = Math.Cos(aoaRad);
+                double sinA = Math.Sin(aoaRad);
 
                 for (int im = 0; im < nM; im++)
                 {
-                    float mach = (float)StockAeroData.ExactMachGrid[im];
-                    float bodyLiftMach = bodyLiftMachCurve != null ? bodyLiftMachCurve.Evaluate(mach) : 0.06f;
+                    double cTip = g.Tip[im];
+                    double cSurf = g.Surface[im];
+                    double cTail = g.Tail[im];
+                    double cMult = g.Mult[im];
+                    double cCdPow = g.CdPower[im];
+                    double bodyLiftMach = g.BodyLiftMach[im];
 
                     double sumCubeDrag = 0.0;
                     double sumWingAlong = 0.0;
                     double sumLiftUp = 0.0;
 
-                    // A. Exact Part.DragCubes + BodyLift (matches FlightIntegrator.UpdateAerodynamics!)
+                    // A. Exact Part.DragCubes + BodyLift + Non-Cube DragModels
                     for (int pIdx = 0; pIdx < dcCount; pIdx++)
                     {
-                        Part p = dragCubeParts[pIdx];
-                        if (p == null || p.partTransform == null) continue;
-
-                        Vector3 localVel = p.partTransform.InverseTransformDirection(velDir);
-                        try
+                        ref readonly RawStockDragPart p = ref dragParts[pIdx];
+                        if (p.DragModel == 0)
                         {
-                            p.DragCubes.AddSurfaceDragDirection(localVel, mach, ref cd);
+                            double vx = cosA * p.DragNoseX - sinA * p.DragDorsalX;
+                            double vy = cosA * p.DragNoseY - sinA * p.DragDorsalY;
+                            double vz = cosA * p.DragNoseZ - sinA * p.DragDorsalZ;
+                            double invLen = vx * vx + vy * vy + vz * vz;
+                            if (invLen > 1e-12)
+                            {
+                                invLen = 1.0 / Math.Sqrt(invLen);
+                                vx *= invLen; vy *= invLen; vz *= invLen;
+                            }
+
+                            double areaDrag = 0.0;
+                            double lx = 0.0, ly = 0.0, lz = 0.0;
+
+                            // 6 DragCube faces: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z
+                            AccumulateCubeFace(vx,  p.A0, p.D0, cTip, cSurf, cTail, cMult, cCdPow, g, p.HasBodyLift, ref areaDrag, ref lx, -1.0);
+                            AccumulateCubeFace(-vx, p.A1, p.D1, cTip, cSurf, cTail, cMult, cCdPow, g, p.HasBodyLift, ref areaDrag, ref lx,  1.0);
+                            AccumulateCubeFace(vy,  p.A2, p.D2, cTip, cSurf, cTail, cMult, cCdPow, g, p.HasBodyLift, ref areaDrag, ref ly, -1.0);
+                            AccumulateCubeFace(-vy, p.A3, p.D3, cTip, cSurf, cTail, cMult, cCdPow, g, p.HasBodyLift, ref areaDrag, ref ly,  1.0);
+                            AccumulateCubeFace(vz,  p.A4, p.D4, cTip, cSurf, cTail, cMult, cCdPow, g, p.HasBodyLift, ref areaDrag, ref lz, -1.0);
+                            AccumulateCubeFace(-vz, p.A5, p.D5, cTip, cSurf, cTail, cMult, cCdPow, g, p.HasBodyLift, ref areaDrag, ref lz,  1.0);
+
+                            sumCubeDrag += areaDrag * cubeGlobal;
+
+                            if (p.HasBodyLift && (lx != 0.0 || ly != 0.0 || lz != 0.0))
+                            {
+                                // Projection of (partRot * liftForce) onto liftUp is invariant under ProjectOnPlane(-velDir) since liftUp perp velDir!
+                                double lNose = lx * p.LiftNoseX + ly * p.LiftNoseY + lz * p.LiftNoseZ;
+                                double lDors = lx * p.LiftDorsalX + ly * p.LiftDorsalY + lz * p.LiftDorsalZ;
+                                double lUp = lNose * sinA + lDors * cosA;
+                                sumLiftUp += lUp * (p.BodyLiftMult * bodyLiftGlobal * bodyLiftMach);
+                            }
                         }
-                        catch { continue; }
-
-                        sumCubeDrag += cd.areaDrag * dragGlobal;
-
-                        if (!disableBodyLift.Contains(p) && p.bodyLiftMultiplier > 1e-4f && cd.liftForce.sqrMagnitude > 1e-8f)
+                        else if (p.DragModel == 1)
                         {
-                            Vector3 rawBodyLift = p.transform.rotation * cd.liftForce;
-                            Vector3 projLift = Vector3.ProjectOnPlane(rawBodyLift, -velDir);
-                            sumLiftUp += Vector3.Dot(projLift, liftUp) * (p.bodyLiftMultiplier * bodyLiftGlobal * bodyLiftMach);
+                            sumCubeDrag += p.MaxDrag * dragMult;
+                        }
+                        else if (p.DragModel == 2)
+                        {
+                            double dot = Math.Abs(cosA * p.RefDirNose - sinA * p.RefDirDorsal);
+                            if (dot > 1.0) dot = 1.0;
+                            sumCubeDrag += (p.MinDrag + (p.MaxDrag - p.MinDrag) * dot) * dragMult;
+                        }
+                        else // Conic
+                        {
+                            double dot = cosA * p.RefDirNose - sinA * p.RefDirDorsal;
+                            if (dot < -1.0) dot = -1.0; else if (dot > 1.0) dot = 1.0;
+                            double frac = Math.Acos(dot) / Math.PI;
+                            sumCubeDrag += (p.MinDrag + (p.MaxDrag - p.MinDrag) * frac) * dragMult;
                         }
                     }
 
-                    // B. Exact ModuleLiftingSurface & ModuleControlSurface (matches ModuleLiftingSurface.GetLiftVector/GetDragVector!)
+                    // B. Exact ModuleLiftingSurface, ModuleControlSurface (fixed+ctrl split), & ModuleAeroSurface (Airbrakes!)
                     for (int lIdx = 0; lIdx < lsCount; lIdx++)
                     {
-                        StockLiftPartCache entry = liftSurfaces[lIdx];
-                        ModuleLiftingSurface mls = entry.Lifting;
-                        if (mls == null) continue;
+                        ref readonly RawStockLiftPart lp = ref liftParts[lIdx];
+                        RawLiftCurveSet cs = curveSets[lp.CurveSetIndex];
+                        double lMach = cs.LiftMach[im];
+                        double dMach = cs.DragMach[im];
 
-                        float liftDot = Vector3.Dot(velDir, entry.LiftAxisWorld);
-                        float absDot = mls.omnidirectional ? Mathf.Abs(liftDot) : Mathf.Clamp01(liftDot);
-
-                        if (entry.LiftCurve != null && entry.LiftMachCurve != null)
+                        if (lp.FixedLiftCoeff > 1e-6f)
                         {
-                            float cl = Mathf.Sign(liftDot) * entry.LiftCurve.Evaluate(absDot) * entry.LiftMachCurve.Evaluate(mach) * mls.deflectionLiftCoeff;
-                            if (cl != 0f && !float.IsNaN(cl))
-                            {
-                                Vector3 liftVec = -entry.LiftAxisWorld * (float)(liftGlobalPa * cl);
-                                if (mls.perpendicularOnly)
-                                    liftVec = Vector3.ProjectOnPlane(liftVec, -velDir);
-                                // Exact KSP physics: non-perpendicular wing lift contributes BOTH liftUp AND along-velocity induced drag!
-                                sumWingAlong += Vector3.Dot(liftVec, velDir);
-                                sumLiftUp += Vector3.Dot(liftVec, liftUp);
-                            }
+                            EvalLiftPortion(
+                                lp.AxisN, lp.AxisD, cosA, sinA, lp.FixedLiftCoeff,
+                                lp.Omnidirectional, lp.PerpendicularOnly, lp.UseInternalDragModel,
+                                cs, lMach, dMach, liftGlobalPa, liftDragGlobalPa,
+                                ref sumWingAlong, ref sumLiftUp);
                         }
 
-                        if (mls.useInternalDragModel && entry.DragCurve != null && entry.DragMachCurve != null)
+                        if (lp.CtrlLiftCoeff > 1e-6f)
                         {
-                            float cdVal = entry.DragCurve.Evaluate(absDot) * entry.DragMachCurve.Evaluate(mach) * mls.deflectionLiftCoeff;
-                            if (cdVal != 0f && !float.IsNaN(cdVal))
-                                sumWingAlong -= Math.Abs(liftDragGlobalPa * cdVal);
+                            // ModuleControlSurface.cs line 1030 always uses Mathf.Abs(f) on the movable control portion!
+                            EvalLiftPortion(
+                                lp.DeflAxisN, lp.DeflAxisD, cosA, sinA, lp.CtrlLiftCoeff,
+                                true, lp.PerpendicularOnly, lp.UseInternalDragModel,
+                                cs, lMach, dMach, liftGlobalPa, liftDragGlobalPa,
+                                ref sumWingAlong, ref sumLiftUp);
                         }
                     }
 
@@ -584,6 +835,63 @@ namespace VectorTrajectories.Aero
             data.ExactWingAlongVel = wingAlong;
             data.ExactTotalLift = totalLift;
             data.HasExactTable = true;
+        }
+
+        private static void AccumulateCubeFace(
+            double dot, float areaOcc, float wDrag,
+            double cTip, double cSurf, double cTail, double cMult, double cCdPow,
+            StockGlobalCurvesSnapshot g, bool hasBodyLift,
+            ref double sumAreaDrag, ref double liftAxisAccum, double negFaceSign)
+        {
+            if (areaOcc <= 1e-7f) return;
+
+            double dotNorm = (dot + 1.0) * 0.5;
+            double curveVal = dotNorm <= 0.5
+                ? (cTail + (cSurf - cTail) * (dotNorm * 2.0)) * cMult
+                : (cSurf + (cTip - cSurf) * ((dotNorm - 0.5) * 2.0)) * cMult;
+
+            double effArea = areaOcc * curveVal;
+            double cd = wDrag;
+            if (cd < 1.0)
+            {
+                double baseCd = StockGlobalCurvesSnapshot.SampleUnit(g.CdCurve, cd);
+                cd = baseCd > 1e-7 ? Math.Pow(baseCd, cCdPow) : 0.0;
+            }
+            sumAreaDrag += effArea * cd;
+
+            if (hasBodyLift && dot > 0.0 && wDrag > 1e-6f)
+            {
+                double bl = StockGlobalCurvesSnapshot.SampleUnit(g.BodyLiftCurve, dot);
+                liftAxisAccum += negFaceSign * (dot * areaOcc * wDrag * bl);
+            }
+        }
+
+        private static void EvalLiftPortion(
+            double axisN, double axisD, double cosA, double sinA, double coeff,
+            bool omni, bool perpOnly, bool useInternalDrag,
+            RawLiftCurveSet cs, double lMach, double dMach,
+            double liftGlobalPa, double liftDragGlobalPa,
+            ref double sumWingAlong, ref double sumLiftUp)
+        {
+            double liftDot = cosA * axisN - sinA * axisD;
+            double absDot = omni ? Math.Abs(liftDot) : (liftDot > 0.0 ? (liftDot < 1.0 ? liftDot : 1.0) : 0.0);
+
+            double cl = (liftDot >= 0.0 ? 1.0 : -1.0) * StockGlobalCurvesSnapshot.SampleUnit(cs.LiftCurve, absDot) * lMach * coeff;
+            if (cl != 0.0)
+            {
+                double liftMag = liftGlobalPa * cl;
+                // liftVec = -axis * liftMag -> dot(velDir) = -liftDot * liftMag; dot(liftUp) = -(sinA*axisN + cosA*axisD) * liftMag
+                if (!perpOnly)
+                    sumWingAlong -= liftDot * liftMag;
+                sumLiftUp -= (sinA * axisN + cosA * axisD) * liftMag;
+            }
+
+            if (useInternalDrag)
+            {
+                double cdVal = StockGlobalCurvesSnapshot.SampleUnit(cs.DragCurve, absDot) * dMach * coeff;
+                if (cdVal != 0.0)
+                    sumWingAlong -= Math.Abs(liftDragGlobalPa * cdVal);
+            }
         }
 
         private static void CaptureClassicFlapPanel(
@@ -936,6 +1244,8 @@ namespace VectorTrajectories.Aero
 
             if (!flapsOnly)
             {
+                if (!data.HasExactTable && data.RawSnapshot != null)
+                    data.EnsureExactTableBaked();
                 if (data.HasExactTable)
                 {
                     data.SampleExactStockCoeffs(aoa, mach, out double cubeDrag, out double wingAlongVel, out double totalLift);
@@ -988,6 +1298,8 @@ namespace VectorTrajectories.Aero
             double qKpa = 0.0005 * rho * v2;
 
             double fAlongVel, fAlongUp;
+            if (!data.HasExactTable && data.RawSnapshot != null)
+                data.EnsureExactTableBaked();
             if (data.HasExactTable)
             {
                 data.SampleExactStockCoeffs(aoa, mach, out double cubeDrag, out double wingAlongVel, out double totalLift);

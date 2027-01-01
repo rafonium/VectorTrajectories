@@ -86,6 +86,7 @@ namespace VectorTrajectories.Solver
             StockAeroData atmo = req.StockData;
             if (!patch.HasAtmosphere || atmo == null || patch.AtmoDepth < 100.0 || massTonnes <= 1e-5)
                 return summary;
+            atmo.EnsureExactTableBaked();
 
             double vOrb = Math.Sqrt(patch.GravParam / Math.Max(1000.0, patch.BodyRadius));
             double altHyper = patch.AtmoDepth * 0.45;
@@ -127,12 +128,12 @@ namespace VectorTrajectories.Solver
             summary.HypersonicLD = Math.Min(6.0, clAH / Math.Max(0.05, cdAH));
             summary.BallisticCoeffKgM2 = (massTonnes * 1000.0) / Math.Max(0.05, cdAH);
 
-            // 2. Sweep supersonic polar [4 deg .. maxAoA] to auto-discover actual Best L/D AoA!
-            double bestAoADeg = Math.Min(maxAoADeg, vehicleClass == EntryVehicleClass.Spaceplane ? 15.0 : maxAoADeg);
+            // 2. Sweep supersonic polar [2.5 deg .. maxAoA] to auto-discover actual Best L/D AoA!
+            double bestAoADeg = Math.Min(maxAoADeg, vehicleClass == EntryVehicleClass.Spaceplane ? 12.0 : maxAoADeg);
             double bestLD = 0.0;
-            double sweepMin = vehicleClass == EntryVehicleClass.Starship ? Math.Max(18.0, maxAoADeg * 0.55) : 4.0;
+            double sweepMin = vehicleClass == EntryVehicleClass.Starship ? Math.Max(18.0, maxAoADeg * 0.55) : 2.5;
             double sweepMax = Math.Max(sweepMin + 2.0, maxAoADeg);
-            int steps = 12;
+            int steps = 16;
             for (int i = 0; i <= steps; i++)
             {
                 double aDeg = sweepMin + (sweepMax - sweepMin) * (i / (double)steps);
@@ -147,7 +148,7 @@ namespace VectorTrajectories.Solver
                 }
             }
 
-            summary.BestLdAoADeg = Math.Max(4.0, Math.Min(maxAoADeg, bestAoADeg));
+            summary.BestLdAoADeg = Math.Max(2.5, Math.Min(maxAoADeg, bestAoADeg));
             summary.SupersonicLD = Math.Min(12.0, bestLD);
 
             // Loh / Sanger physics-based crossrange estimate (scales automatically from Kerbin to RSS Earth/Mars!)

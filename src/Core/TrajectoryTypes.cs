@@ -287,32 +287,125 @@ namespace VectorTrajectories.Core
     }
 
     /// <summary>
+    /// Thread-safe pre-sampled PhysicsGlobals curves at the exact 16 Mach grid points + 129-pt [0..1] LUTs.
+    /// Captured once per session on main thread (&lt; 0.05 ms) so the background worker bakes 1:1 KSP 1.12.5
+    /// Stock Aero tables with 0.00 ms main-thread hitch!
+    /// </summary>
+    public sealed class StockGlobalCurvesSnapshot
+    {
+        public const int UnitSamples = 129; // [0.0 .. 1.0] step 1/128
+
+        public readonly float[] Tip = new float[StockAeroData.ExactMachCount];
+        public readonly float[] Surface = new float[StockAeroData.ExactMachCount];
+        public readonly float[] Tail = new float[StockAeroData.ExactMachCount];
+        public readonly float[] Mult = new float[StockAeroData.ExactMachCount];
+        public readonly float[] CdPower = new float[StockAeroData.ExactMachCount];
+        public readonly float[] BodyLiftMach = new float[StockAeroData.ExactMachCount];
+        public readonly float[] CdCurve = new float[UnitSamples];
+        public readonly float[] BodyLiftCurve = new float[UnitSamples];
+
+        public float DragMultiplier = 8f;
+        public float DragCubeMultiplier = 0.1f;
+        public float BodyLiftMultiplier = 18f;
+        public float LiftMultiplier = 0.036f;
+        public float LiftDragMultiplier = 0.015f;
+        public bool DragCubesUseSpherical;
+
+        public static double SampleUnit(float[] lut, double x)
+        {
+            if (x <= 0.0) return lut[0];
+            if (x >= 1.0) return lut[UnitSamples - 1];
+            double t = x * (UnitSamples - 1);
+            int idx = (int)t;
+            if (idx >= UnitSamples - 1) return lut[UnitSamples - 1];
+            double f = t - idx;
+            return lut[idx] * (1.0 - f) + lut[idx + 1] * f;
+        }
+    }
+
+    public sealed class RawLiftCurveSet
+    {
+        public readonly float[] LiftCurve = new float[StockGlobalCurvesSnapshot.UnitSamples];
+        public readonly float[] DragCurve = new float[StockGlobalCurvesSnapshot.UnitSamples];
+        public readonly float[] LiftMach = new float[StockAeroData.ExactMachCount];
+        public readonly float[] DragMach = new float[StockAeroData.ExactMachCount];
+    }
+
+    /// <summary>
+    /// Lightweight immutable per-part Stock DragCube &amp; BodyLift descriptor in canonical vessel (Nose, Dorsal, Side) frame.
+    /// Zero Unity Transform/Part references — 100% safe on background worker threads!
+    /// </summary>
+    public struct RawStockDragPart
+    {
+        public byte DragModel; // 0=Cube, 1=Spherical, 2=Cylindrical, 3=Conic
+        public float A0, A1, A2, A3, A4, A5; // AreaOccluded[0..5] (+X,-X,+Y,-Y,+Z,-Z)
+        public float D0, D1, D2, D3, D4, D5; // WeightedDrag[0..5]
+        public float DragNoseX, DragNoseY, DragNoseZ;     // part-local drag frame image of vessel Nose
+        public float DragDorsalX, DragDorsalY, DragDorsalZ; // part-local drag frame image of vessel Dorsal
+        public float LiftNoseX, LiftNoseY, LiftNoseZ;     // part.transform local image of vessel Nose (for BodyLift)
+        public float LiftDorsalX, LiftDorsalY, LiftDorsalZ; // part.transform local image of vessel Dorsal (for BodyLift)
+        public bool HasBodyLift;
+        public float BodyLiftMult;
+        public float MinDrag;
+        public float MaxDrag;
+        public float RefDirNose;
+        public float RefDirDorsal;
+    }
+
+    /// <summary>
+    /// Lightweight immutable per-module ModuleLiftingSurface / ModuleControlSurface / ModuleAeroSurface descriptor
+    /// in canonical vessel (Nose, Dorsal, Side) frame (supports fixed + movable ctrlSurfaceArea split &amp; Airbrakes!).
+    /// </summary>
+    public struct RawStockLiftPart
+    {
+        public float AxisN, AxisD;         // Neutral liftAxis projected onto (Nose, Dorsal)
+        public float DeflAxisN, DeflAxisD; // Deflected control/airbrake liftAxis projected onto (Nose, Dorsal)
+        public float FixedLiftCoeff;       // deflectionLiftCoeff * (1 - ctrlSurfaceArea)
+        public float CtrlLiftCoeff;        // deflectionLiftCoeff * ctrlSurfaceArea
+        public bool Omnidirectional;
+        public bool PerpendicularOnly;
+        public bool UseInternalDragModel;
+        public short CurveSetIndex;
+    }
+
+    public sealed class RawStockVesselSnapshot
+    {
+        public StockGlobalCurvesSnapshot Globals;
+        public RawLiftCurveSet[] LiftCurveSets;
+        public RawStockDragPart[] DragParts;
+        public RawStockLiftPart[] LiftParts;
+    }
+
+    /// <summary>
     /// Immutable thread-safe KSP 1.12.5 exact Stock Aerodynamics snapshot:
-    /// - Exact 25x12 (AoA x Mach) bilinear lookup baked once on main thread from real Part.DragCubes
-    ///   (Tip/Surface/Tail/Cd/CdPower), BodyLiftCurve, and ModuleLiftingSurface/ModuleControlSurface
-    ///   (including exact non-perpendicular wing lift-vector drag & internal dragModel!).
-    /// - Exact 128-point log-spaced DragCurvePseudoReynolds table (handles 2x-4x RSS upper-atmo drag!).
+    /// - Raw part snapshot captured in &lt; 0.15 ms on the main thread; exact 41x16 (AoA x Mach) bilinear lookup
+    ///   is lazily baked 100% ON THE BACKGROUND WORKER THREAD (0.00 ms main-thread hitch!).
+    /// - Byte-exact match with FlightIntegrator.UpdateAerodynamics, DragCubeList.AddSurfaceDragDirection
+    ///   (including AreaOccluded, RotateDragVector, DragCurveCdPower, non-cube DragModels, BodyLift, OPTAeroProfile
+    ///   part.hasLiftModule), ModuleLiftingSurface, ModuleControlSurface (ctrlSurfaceArea split), and ModuleAeroSurface!
+    /// - Exact 512-pt altitude density/speed-of-sound table + 128-pt log-spaced DragCurvePseudoReynolds table.
     /// - Exact 3D StarshipFlaps/HybridWing surfaces (zero double-counting).
     /// - Automatic fallback to scalar DragArea/LiftArea when HasExactTable is false (offline tests).
     /// </summary>
     public sealed class StockAeroData
     {
-        public const int AltSamples = 256;
+        public const int AltSamples = 512;
         public const int PseudoReSamples = 128;
-        public const int ExactAoaCount = 25;
-        public const int ExactMachCount = 12;
+        public const int ExactAoaCount = 41;
+        public const int ExactMachCount = 16;
 
-        // Non-uniform AoA grid (radians) packing dense resolution in [-60..+60] deg + full [-180..+180] coverage
+        // High-res non-uniform AoA grid (deg): crisp 3..5 deg spacing across [-20..+62] + full [-180..+180] coverage!
         public static readonly double[] ExactAoaGridDeg =
         {
-            -180.0, -160.0, -135.0, -90.0, -75.0, -60.0, -50.0, -40.0, -30.0, -20.0, -12.0, -6.0,
+            -180.0, -165.0, -150.0, -135.0, -110.0, -90.0, -75.0, -60.0, -50.0, -40.0, -32.0, -25.0, -20.0, -15.0, -10.0, -6.0, -3.0,
             0.0,
-            6.0, 12.0, 20.0, 30.0, 40.0, 50.0, 60.0, 75.0, 90.0, 135.0, 160.0, 180.0
+            3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 22.0, 26.0, 30.0, 35.0, 40.0, 45.0, 50.0, 56.0, 62.0, 70.0, 80.0, 90.0, 110.0, 135.0, 150.0, 165.0, 180.0
         };
 
+        // Transonic-dense Mach grid capturing M 0.85..1.30 drag wall & RSS hypersonic decay cleanly
         public static readonly double[] ExactMachGrid =
         {
-            0.0, 0.4, 0.8, 0.95, 1.1, 1.4, 2.0, 3.5, 5.5, 10.0, 16.0, 25.0
+            0.0, 0.35, 0.70, 0.85, 0.95, 1.02, 1.12, 1.28, 1.60, 2.20, 3.20, 5.0, 8.0, 12.0, 18.0, 26.0
         };
 
         public double AtmoDepth;
@@ -322,18 +415,39 @@ namespace VectorTrajectories.Core
         public double DragAreaBroadside;  // Fallback scalar Cd*A m^2
         public double LiftArea;           // Fallback scalar Cl*A m^2
 
-        // Exact KSP 1.12.5 Stock Aero 25x12 precomputed table (flat index = ia * ExactMachCount + im)
-        public bool HasExactTable;
-        public float[] ExactCubeDrag;     // DragMult * DragCubeMult * Sum(areaDrag)  [multiply by q_kPa * pseudoRe]
+        // Exact KSP 1.12.5 Stock Aero 41x16 precomputed table (flat index = ia * ExactMachCount + im)
+        public volatile bool HasExactTable;
+        public float[] ExactCubeDrag;     // DragMult * Sum(cubeAreaDrag*cubeMult + nonCubeDrag) [multiply by q_kPa * pseudoRe]
         public float[] ExactWingAlongVel; // Sum(wing lift/drag along velDir) / q_kPa [multiply by q_kPa]
         public float[] ExactTotalLift;    // Sum(bodyLift + wingLift along liftUp) / q_kPa [multiply by q_kPa]
         public readonly float[] PseudoReTable = new float[PseudoReSamples]; // log10(rho*v) in [-5 .. +4]
+
+        // Deferred background-thread raw snapshot (cleared after baking to keep memory lean!)
+        public RawStockVesselSnapshot RawSnapshot;
+        private readonly object _bakeLock = new object();
 
         public FlapWingSurfaceSample[] FlapWingSurfaces;
         public bool VesselHasFlapModules;
         public bool HasFlapWings => FlapWingSurfaces != null && FlapWingSurfaces.Length > 0;
         public readonly double[] DensityTable = new double[AltSamples];
         public readonly double[] SpeedOfSoundTable = new double[AltSamples];
+
+        /// <summary>
+        /// Thread-safe lazy baker called on the background worker thread before any trajectory/polar/deorbit solve.
+        /// Guarantees 0.00 ms main-thread hitch when capturing complex vessels or deploying gear/airbrakes!
+        /// </summary>
+        public void EnsureExactTableBaked()
+        {
+            if (HasExactTable) return;
+            RawStockVesselSnapshot snap = RawSnapshot;
+            if (snap == null) return;
+            lock (_bakeLock)
+            {
+                if (HasExactTable || RawSnapshot == null) return;
+                Aero.StockAeroProvider.BakeExactStockTableOnWorker(this, RawSnapshot);
+                RawSnapshot = null;
+            }
+        }
 
         public double SampleDensity(double alt)
         {

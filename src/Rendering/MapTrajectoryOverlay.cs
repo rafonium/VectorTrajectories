@@ -474,14 +474,30 @@ namespace VectorTrajectories.Rendering
             Vector3d rwyA = body.GetWorldSurfacePosition(_termOverlay.RwyStartLat, _termOverlay.RwyStartLon, _termOverlay.RwyStartAlt + 15.0);
             Vector3d rwyB = body.GetWorldSurfacePosition(_termOverlay.RwyEndLat, _termOverlay.RwyEndLon, _termOverlay.RwyEndAlt + 15.0);
             Vector3d activeThr = _termOverlay.ActiveEndB ? rwyB : rwyA;
+            Vector3d farEnd = _termOverlay.ActiveEndB ? rwyA : rwyB;
             Vector3d fafPos = body.GetWorldSurfacePosition(_termOverlay.FafLat, _termOverlay.FafLon, _termOverlay.FafAlt);
-            Vector3d wp1Pos = body.GetWorldSurfacePosition(_termOverlay.Wp1Lat, _termOverlay.Wp1Lon, _termOverlay.Wp1Alt);
 
-            // Bright emerald runway bar + cyan extended glideslope centerline to FAF
+            double skyGateAlt = body.atmosphere ? Math.Max(4200.0, Math.Min(10000.0, body.atmosphereDepth * 0.0715)) : 5000.0;
+            double thrAlt = _termOverlay.ActiveEndB ? _termOverlay.RwyEndAlt : _termOverlay.RwyStartAlt;
+            Vector3d skyGatePos = body.GetWorldSurfacePosition(_termOverlay.FafLat, _termOverlay.FafLon, thrAlt + skyGateAlt);
+
+            // Bright emerald runway bar + cyan extended Imaginary Runway Line & +/-1 km Sky Gate bracket at 10 km AGL
             AddRibbonSegment(cam, draw3D, rwyA, rwyB, 3.8f, new Color32(34, 197, 94, 255));
             AddRibbonSegment(cam, draw3D, activeThr, fafPos, 2.4f, new Color32(56, 189, 248, 235));
+            AddRibbonSegment(cam, draw3D, fafPos, skyGatePos, 1.8f, new Color32(56, 189, 248, 175));
 
-            // 32-segment amber HAC cylinder ring at FAF altitude
+            Vector3d rwyVec = farEnd - activeThr;
+            if (rwyVec.sqrMagnitude > 100.0)
+            {
+                Vector3d rwyFwd = rwyVec.normalized;
+                Vector3d gUp = (skyGatePos - body.position).normalized;
+                Vector3d gRight = Vector3d.Cross(gUp, rwyFwd).normalized;
+                Color32 gateCol = new Color32(56, 189, 248, 240);
+                AddRibbonSegment(cam, draw3D, skyGatePos, skyGatePos - rwyFwd * 16000.0, 1.9f, new Color32(56, 189, 248, 155));
+                AddRibbonSegment(cam, draw3D, skyGatePos - gRight * 1000.0, skyGatePos + gRight * 1000.0, 2.8f, gateCol);
+            }
+
+            // 32-segment amber Alignment Cone ring at FAF altitude
             Vector3d hacCtr = body.GetWorldSurfacePosition(_termOverlay.HacCenterLat, _termOverlay.HacCenterLon, _termOverlay.FafAlt);
             Vector3d up = (hacCtr - body.position).normalized;
             Vector3d bUp = body.transform.up;
@@ -502,8 +518,8 @@ namespace VectorTrajectories.Rendering
                 prevPt = curPt;
             }
 
-            // WP1 tangent entry marker
-            AddSurfaceDiamond(cam, draw3D, body, wp1Pos - body.position, 0.55f, new Color32(56, 189, 248, 240));
+            // Sky Gate diamond marker at 10 km AGL on Imaginary Runway Line
+            AddSurfaceDiamond(cam, draw3D, body, skyGatePos - body.position, 0.55f, new Color32(56, 189, 248, 240));
         }
 
         private void AddRibbonSegment(Camera cam, bool draw3D, Vector3d a, Vector3d b, float width, Color32 col)

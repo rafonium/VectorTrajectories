@@ -92,6 +92,9 @@ namespace VectorTrajectories.Core
         public double MaxGForceLimit;        // Structural G-load guard threshold
         public double TaemDistanceMeters;    // Optimal standoff distance uprange of target at TAEM handoff
         public double TaemCutoffMach;        // Terminal Mach handoff threshold (e.g. 2.0 plane, 0.85 starship)
+        public double SkyGateAltMeters;      // Safe target altitude (m AGL) at Imaginary Line Sky Gate (0 = auto: 10 km RSS / 5 km Kerbin)
+        public bool HasSkyGatePos;           // True when exact Runway Imaginary Line Sky Gate position is locked
+        public Vector3d SkyGateBodyLocalPos; // Exact body-local position of Runway Imaginary Line Sky Gate (FAF)
         public bool InvertLift;              // User lift polarity invert toggle
         public bool EnableOnlineAeroBias;    // Feed live (kD, kL) aero estimator into predictor
         public bool EnableAoAModulation;     // Secondary AoA energy trim within [minAoA..MaxAoA] when bank saturates
@@ -135,6 +138,7 @@ namespace VectorTrajectories.Core
         public bool UseFar;
         public bool FarOffMainThread;
         public StockAeroData StockData;
+        public int StockAeroSignature;
     }
 
     /// <summary>
