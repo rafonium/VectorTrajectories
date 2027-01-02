@@ -587,8 +587,11 @@ namespace VectorTrajectories.Aero
                     }
                 }
 
-                // 2. Skip non-physics drag parts only if PhysicsGlobals disables drag on them
-                if (p.rb == null && !applyNonPhysicsDrag) continue;
+                // 2. Skip non-physics drag parts only if PhysicsGlobals disables drag on them.
+                //    Use physicalSignificance + Part.Rigidbody (instead of raw p.rb == null) so
+                //    compound-rigidbody engines (e.g. ByeWobble) keep full drag on physical child parts!
+                bool isNonPhysicsPart = (p.physicalSignificance != Part.PhysicalSignificance.FULL) || (p.Rigidbody == null);
+                if (isNonPhysicsPart && !applyNonPhysicsDrag) continue;
                 if (p.dragModel == Part.DragModel.NONE) continue;
 
                 bool hasCube = p.DragCubes != null && !p.DragCubes.None && !useSphericalGlobal &&
