@@ -126,6 +126,39 @@ namespace VectorTrajectories
             return false;
         }
 
+        /// <summary>
+        /// Zero-GC atmospheric handoff snapshot for unified orbit renderers (e.g. MoarConics VectorOrbitRenderer):
+        /// allows vacuum orbital conics to clip cleanly at <paramref name="atmoEntryUT"/> with zero double lines
+        /// and harmonize inertial opacity when Body-Fixed mode is enabled.
+        /// </summary>
+        public static bool TryGetHandoffInfo(
+            out bool active,
+            out int bodyIndex,
+            out bool hasAtmoEntry,
+            out double atmoEntryUT,
+            out bool hasImpact,
+            out bool bodyFixed,
+            out bool displayComplete,
+            out int solveSeq)
+        {
+            var ctrl = VectorTrajectoriesController.Instance;
+            if (ctrl != null && ctrl.IsEngineActive)
+            {
+                return ctrl.TryGetHandoffInfo(
+                    out active, out bodyIndex, out hasAtmoEntry, out atmoEntryUT,
+                    out hasImpact, out bodyFixed, out displayComplete, out solveSeq);
+            }
+            active = hasAtmoEntry = hasImpact = bodyFixed = displayComplete = false;
+            bodyIndex = solveSeq = -1;
+            atmoEntryUT = 0.0;
+            return false;
+        }
+
+        public static void SetSharedRibbonWidthScale(float widthScale)
+        {
+            VectorTrajectoriesController.Instance?.SetSharedRibbonWidthScale(widthScale);
+        }
+
         public static void SetBankGuidanceConfig(bool enabled, double maxBankDeg, double fixedBankDeg, bool invertLift, double terminalCutoffMach)
         {
             VectorTrajectoriesController.Instance?.SetBankGuidanceConfig(enabled, maxBankDeg, fixedBankDeg, invertLift, terminalCutoffMach);

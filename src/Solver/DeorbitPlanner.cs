@@ -1928,9 +1928,13 @@ namespace VectorTrajectories.Solver
                 }
             }
 
+            double rearAoATrim = (_tmpReq.Energy.VehicleClass == EntryVehicleClass.Starship &&
+                                  _tmpReq.Energy.EnableAoAModulation && _tmpReq.Energy.UseAutoAoASchedule)
+                ? Math.Max(0.0, 85.0 - Math.Max(4.0, Math.Min(85.0, _tmpReq.Energy.MaxAoADeg)))
+                : 0.0;
             EntryPropagator.TrialResult tRear = EntryPropagator.SimulateTrial(
                 far, _tmpReq, in patch, in polar, eiPos, eiVel, eiUT, eiUT + 7200.0, invMass,
-                invBodyRot, refLocalPos, refLocalVel, maxBankRad, Math.Min(maxBankRad, sigmaFRad * 1.6), 0.0,
+                invBodyRot, refLocalPos, refLocalVel, maxBankRad, Math.Min(maxBankRad, sigmaFRad * 1.6), rearAoATrim,
                 enableSTurns: true, forcedSign: 1, dragBias: dragBias, liftBias: liftBias,
                 outBuf: null, previewPts: null, previewCap: 0, out _);
 

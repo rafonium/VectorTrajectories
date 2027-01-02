@@ -67,15 +67,17 @@ namespace VectorTrajectories.Solver
             EntryVehicleClass vehicleClass,
             double maxAoADeg)
         {
+            bool isStarship = vehicleClass == EntryVehicleClass.Starship;
+            double clampedAoA = Math.Max(4.0, Math.Min(85.0, maxAoADeg));
             var summary = new AeroPolarSummary
             {
                 Valid = false,
-                MaxAoADeg = maxAoADeg,
+                MaxAoADeg = clampedAoA,
                 BestLdAoADeg = vehicleClass == EntryVehicleClass.Spaceplane
-                    ? Math.Min(maxAoADeg, 15.0)
-                    : (vehicleClass == EntryVehicleClass.Starship ? Math.Max(35.0, maxAoADeg * 0.85) : maxAoADeg),
-                HypersonicLD = vehicleClass == EntryVehicleClass.Spaceplane ? 0.9 : (vehicleClass == EntryVehicleClass.Starship ? 0.35 : 0.20),
-                SupersonicLD = vehicleClass == EntryVehicleClass.Spaceplane ? 1.8 : (vehicleClass == EntryVehicleClass.Starship ? 0.45 : 0.22),
+                    ? Math.Min(clampedAoA, 15.0)
+                    : clampedAoA,
+                HypersonicLD = vehicleClass == EntryVehicleClass.Spaceplane ? 0.9 : (isStarship ? 0.35 : 0.20),
+                SupersonicLD = vehicleClass == EntryVehicleClass.Spaceplane ? 1.8 : (isStarship ? 0.45 : 0.22),
                 BallisticCoeffKgM2 = 400.0,
                 EstMaxCrossrangeKm = patch.BodyRadius * 0.0001 * (vehicleClass == EntryVehicleClass.Spaceplane ? 1.5 : 0.4),
                 HypersonicLiftAreaM2 = 10.0,
@@ -103,8 +105,8 @@ namespace VectorTrajectories.Solver
             double vSuper = Math.Min(vHyper * 0.7, sosSuper * 4.0);
             bool retro = vehicleClass == EntryVehicleClass.Capsule;
 
-            // 1. Evaluate hypersonic point at user's MaxAoA
-            double aoaHyperRad = ToAoARad(maxAoADeg, retro);
+            // 1. Evaluate hypersonic point at user's AoA bound (MaxAoA for Plane/Capsule, MinAoA cruise for Starship)
+            double aoaHyperRad = ToAoARad(clampedAoA, retro);
             EvaluateCanonicalTotal(far, req, in patch, atmo, vHyper, altHyper, aoaHyperRad, out double fVelH, out double fLiftH);
 
             double dragH = Math.Max(1e-6, -fVelH);
@@ -128,15 +130,19 @@ namespace VectorTrajectories.Solver
             summary.HypersonicLD = Math.Min(6.0, clAH / Math.Max(0.05, cdAH));
             summary.BallisticCoeffKgM2 = (massTonnes * 1000.0) / Math.Max(0.05, cdAH);
 
-            // 2. Sweep supersonic polar [2.5 deg .. maxAoA] to auto-discover actual Best L/D AoA!
-            double bestAoADeg = Math.Min(maxAoADeg, vehicleClass == EntryVehicleClass.Spaceplane ? 12.0 : maxAoADeg);
-            double bestLD = 0.0;
-            double sweepMin = vehicleClass == EntryVehicleClass.Starship ? Math.Max(18.0, maxAoADeg * 0.55) : 2.5;
-            double sweepMax = Math.Max(sweepMin + 2.0, maxAoADeg);
-            int steps = 16;
+            // 2. Sweep supersonic polar inside the class's safe AoA band to auto-discover actual Best L/D AoA!
+            //    - Spaceplane / Capsule: [2.5 deg .. MaxAoA]
+            //    - Starship:             [MinAoA .. 85.0 deg] (NEVER dips below user's MinAoA safety floor!)
+            double sweepMin = isStarship ? clampedAoA : 2.5;
+            double sweepMax = isStarship ? 85.0 : Math.Max(4.5, clampedAoA);
+            double bestAoADeg = isStarship
+                ? clampedAoA
+                : Math.Min(clampedAoA, vehicleClass == EntryVehicleClass.Spaceplane ? 12.0 : clampedAoA);
+            double bestLD = -1.0;
+            int steps = (sweepMax - sweepMin) > 0.5 ? 16 : 0;
             for (int i = 0; i <= steps; i++)
             {
-                double aDeg = sweepMin + (sweepMax - sweepMin) * (i / (double)steps);
+                double aDeg = steps > 0 ? (sweepMin + (sweepMax - sweepMin) * (i / (double)steps)) : sweepMin;
                 double aRad = ToAoARad(aDeg, retro);
                 EvaluateCanonicalTotal(far, req, in patch, atmo, vSuper, altSuper, aRad, out double fVelS, out double fLiftS);
                 double dS = Math.Max(1e-6, -fVelS);
@@ -148,8 +154,10 @@ namespace VectorTrajectories.Solver
                 }
             }
 
-            summary.BestLdAoADeg = Math.Max(2.5, Math.Min(maxAoADeg, bestAoADeg));
-            summary.SupersonicLD = Math.Min(12.0, bestLD);
+            summary.BestLdAoADeg = isStarship
+                ? Math.Max(clampedAoA, Math.Min(85.0, bestAoADeg))
+                : Math.Max(2.5, Math.Min(clampedAoA, bestAoADeg));
+            summary.SupersonicLD = Math.Min(12.0, Math.Max(0.0, bestLD));
 
             // Loh / Sanger physics-based crossrange estimate (scales automatically from Kerbin to RSS Earth/Mars!)
             double ldEff = 0.65 * summary.HypersonicLD + 0.35 * Math.Min(summary.SupersonicLD, summary.HypersonicLD * 1.8 + 0.2);
@@ -235,16 +243,26 @@ namespace VectorTrajectories.Solver
 
                 case EntryVehicleClass.Starship:
                 {
-                    // Belly-flop thermal high-AoA hold down to Mach 2.5, gentle transition to terminal belly-flop
-                    // Supports secondary AoA trim within [max(25, maxA-14) .. min(85, maxA+8)] for energy bleed!
-                    double baseDeg = maxA;
-                    if (mach < 2.2)
+                    // Starship MIN AoA profile (safe operating band [minA .. 85 deg]):
+                    // - Hypersonic (Mach >= 4.0): cruise at MinAoA for max safe L/D glide & crossrange authority!
+                    // - Supersonic transition (Mach 4.0 -> 1.5): smooth C1 cosine pitch-up to 82 deg belly-flop
+                    //   BEFORE transonic shockwaves so flaps stay rock-solid into SkydiverGlide -> Flip -> Landing.
+                    // - AoA Energy Modulation (aoaTrimDeg > 0): pitches UP toward 85 deg to bleed overshoot energy,
+                    //   while strictly respecting MinAoA as an inviolable lower safety floor!
+                    double minA = maxA;
+                    double terminalDeg = Math.Max(minA, 82.0);
+                    double baseDeg;
+                    if (mach >= 4.0)
+                        baseDeg = minA;
+                    else if (mach <= 1.5)
+                        baseDeg = terminalDeg;
+                    else
                     {
-                        double t = Math.Max(0.0, Math.Min(1.0, (2.2 - mach) / 1.5));
-                        double terminalDeg = Math.Min(82.0, Math.Max(maxA, 72.0));
-                        baseDeg = maxA + (terminalDeg - maxA) * (0.5 * (1.0 - Math.Cos(t * Math.PI)));
+                        double t = (4.0 - mach) / 2.5;
+                        double s = 0.5 * (1.0 - Math.Cos(t * Math.PI));
+                        baseDeg = minA + (terminalDeg - minA) * s;
                     }
-                    deg = Math.Max(22.0, Math.Min(85.0, baseDeg + aoaTrimDeg));
+                    deg = Math.Max(minA, Math.Min(85.0, baseDeg + aoaTrimDeg));
                     return deg * Deg2Rad;
                 }
 

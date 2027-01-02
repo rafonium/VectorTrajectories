@@ -30,6 +30,7 @@ namespace VectorTrajectories.Core
         private TrajectorySolver _solver;
         private MapTrajectoryOverlay _mapOverlay;
         private FlightTrajectoryOverlay _flightOverlay;
+        private float _sharedWidthScale = 1.0f;
 
         private readonly SolveRequest _scratchReq = new SolveRequest();
         private readonly DeorbitPlanRequest _scratchPlanReq = new DeorbitPlanRequest();
@@ -114,7 +115,10 @@ namespace VectorTrajectories.Core
             _solver = new TrajectorySolver(_far);
 
             if (PlanetariumCamera.Camera != null)
+            {
                 _mapOverlay = PlanetariumCamera.Camera.gameObject.AddComponent<MapTrajectoryOverlay>();
+                _mapOverlay.SetSharedWidthScale(_sharedWidthScale);
+            }
             if (FlightCamera.fetch != null && FlightCamera.fetch.mainCamera != null)
                 _flightOverlay = FlightCamera.fetch.mainCamera.gameObject.AddComponent<FlightTrajectoryOverlay>();
 
@@ -756,7 +760,10 @@ namespace VectorTrajectories.Core
             if (v == null || v.mainBody == null) return false;
             if (!_energyCfg.UseAutoAoASchedule) return false;
             TrajectoryBuffer buf = _solver != null ? _solver.Published : null;
-            double bestLd = (buf != null && buf.Polar.Valid) ? buf.Polar.BestLdAoADeg : Math.Min(_energyCfg.MaxAoADeg, 15.0);
+            double defaultBestLd = _energyCfg.VehicleClass == EntryVehicleClass.Starship
+                ? _energyCfg.MaxAoADeg
+                : Math.Min(_energyCfg.MaxAoADeg, 15.0);
+            double bestLd = (buf != null && buf.Polar.Valid) ? buf.Polar.BestLdAoADeg : defaultBestLd;
             double trim = buf != null ? buf.SolvedAoATrimDeg : 0.0;
             aoaRad = AeroPolarSolver.EvaluateScheduledAoARad(_energyCfg.VehicleClass, v.mach, _energyCfg.MaxAoADeg, bestLd, trim);
             return true;
@@ -1170,6 +1177,49 @@ namespace VectorTrajectories.Core
             }
             entryUT = 0.0;
             return false;
+        }
+
+        public bool TryGetHandoffInfo(
+            out bool active,
+            out int bodyIndex,
+            out bool hasAtmoEntry,
+            out double atmoEntryUT,
+            out bool hasImpact,
+            out bool bodyFixed,
+            out bool displayComplete,
+            out int solveSeq)
+        {
+            TrajectoryBuffer buf = _solver != null ? _solver.Published : null;
+            bool disp = _cfg != null && _cfg.DisplayTrajectories;
+            active = IsEngineActive && disp && buf != null && buf.PointCount >= 2 && buf.BodyIndex >= 0;
+            if (!active)
+            {
+                bodyIndex = -1;
+                hasAtmoEntry = false;
+                atmoEntryUT = 0.0;
+                hasImpact = false;
+                bodyFixed = _cfg != null && _cfg.BodyFixedMode;
+                displayComplete = _cfg != null && _cfg.DisplayComplete;
+                solveSeq = -1;
+                return false;
+            }
+
+            bodyIndex = buf.BodyIndex;
+            hasAtmoEntry = buf.HasAtmoEntry;
+            atmoEntryUT = buf.AtmoEntryUT;
+            hasImpact = buf.HasImpact;
+            bodyFixed = _cfg.BodyFixedMode;
+            displayComplete = _cfg.DisplayComplete;
+            solveSeq = buf.SolveSeq;
+            return true;
+        }
+
+        public void SetSharedRibbonWidthScale(float scale)
+        {
+            float clamped = Mathf.Clamp(scale, 0.70f, 1.60f);
+            if (Mathf.Abs(_sharedWidthScale - clamped) < 0.005f) return;
+            _sharedWidthScale = clamped;
+            _mapOverlay?.SetSharedWidthScale(clamped);
         }
 
         public void SetTargetKSC()

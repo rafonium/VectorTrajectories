@@ -12,18 +12,26 @@ namespace VectorTrajectories.Rendering
     /// </summary>
     public sealed class MapTrajectoryOverlay : MonoBehaviour
     {
-        private const float RibbonWidth = 2.8f;
+        private const float BaseRibbonWidth = 1.65f;
+        private const float WidthAaScale = 1.65f;
 
         private GameObject _meshGo;
         private Mesh _mesh;
         private MeshRenderer _renderer;
         private Material _material;
+        private Texture2D _aaTex;
+        private float _sharedWidthScale = 1.0f;
+        private float _lastWidthScale = 1.0f;
 
         // Reused preallocated lists -> 0 B/frame GC via Unity 2019.4 Mesh.SetVertices(List<T>)!
         private readonly List<Vector3> _verts = new List<Vector3>(2048);
         private readonly List<Vector2> _uvs = new List<Vector2>(2048);
         private readonly List<Color32> _colors = new List<Color32>(2048);
         private readonly List<int> _tris = new List<int>(6144);
+        private readonly Vector3[] _runScaled = new Vector3[TrajectoryBuffer.MaxPoints];
+        private readonly Color32[] _runColors = new Color32[TrajectoryBuffer.MaxPoints];
+        private readonly Vector3[] _runSides = new Vector3[TrajectoryBuffer.MaxPoints];
+        private readonly float[] _runDepths = new float[TrajectoryBuffer.MaxPoints];
 
         private TrajectoryBuffer _buf;
         private DeorbitPlanResult _plan;
@@ -33,7 +41,8 @@ namespace VectorTrajectories.Rendering
         private TrajectoriesSettings _cfg;
         private Vessel _vessel;
 
-        // Dirty-check state -> 0.00 ms/frame when camera & trajectory are steady!
+        // Dirty-check state -> 0.00 ms/frame when camera & trajectory are steady, 0-frame lag when moving!
+        private int _lastEvaluatedFrame = -1;
         private int _lastSeq = -1;
         private int _lastPlanId = -1;
         private int _lastTermRev = -1;
@@ -48,6 +57,8 @@ namespace VectorTrajectories.Rendering
         private Vector3d _lastTgtLocal;
         private Vector3 _lastCamPos;
         private Vector3 _lastCamFwd;
+        private Vector3 _lastCamUp;
+        private Vector3 _lastBodyScaled;
         private float _lastCamFov;
         private int _lastScreenH;
         private float _lastRebuildTime = -10f;
@@ -57,6 +68,8 @@ namespace VectorTrajectories.Rendering
         private Vector3 _camFwd;
         private Vector3 _camUp;
         private float _pixelScale;
+        private float _activeZPlane2D = 50f;
+        private Vector3 _activeVecCamPos;
 
         public void Bind(TrajectoryBuffer buf, TargetProfileState target, TrajectoriesSettings cfg, Vessel vessel,
             DeorbitPlanResult plan = null, bool showFootprint = true, in TerminalOverlayData termOverlay = default)
@@ -70,13 +83,19 @@ namespace VectorTrajectories.Rendering
             _vessel = vessel;
         }
 
+        public void SetSharedWidthScale(float scale)
+        {
+            _sharedWidthScale = Mathf.Clamp(scale, 0.70f, 1.60f);
+        }
+
         private void Awake()
         {
-            _material = MapView.fetch != null ? MapView.fetch.orbitLinesMaterial : null;
+            EnsureAaMaterial();
             _meshGo = new GameObject("VectorTrajectories_MapMesh");
-            _meshGo.layer = MapView.Draw3DLines ? 24 : 31;
+            _meshGo.layer = 31;
             var mf = _meshGo.AddComponent<MeshFilter>();
             _mesh = new Mesh { name = "VectorTrajectoriesRibbon" };
+            _mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
             _mesh.MarkDynamic();
             mf.sharedMesh = _mesh;
 
@@ -87,18 +106,107 @@ namespace VectorTrajectories.Rendering
             _renderer.enabled = false;
         }
 
+        private void EnsureAaMaterial()
+        {
+            if (_material != null && _aaTex != null) return;
+
+            if (_aaTex == null)
+            {
+                const int h = 32;
+                _aaTex = new Texture2D(4, h, TextureFormat.RGBA32, false, false)
+                {
+                    name = "VectorTrajectories_RibbonAA",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear,
+                    anisoLevel = 0
+                };
+                Color32[] px = new Color32[4 * h];
+                for (int y = 0; y < h; y++)
+                {
+                    float dv = Mathf.Abs((y + 0.5f) / h - 0.5f) * 2f;
+                    float t = Mathf.Clamp01((dv - 0.32f) / (0.94f - 0.32f));
+                    float alpha = 1f - t * t * (3f - 2f * t);
+                    byte a = (byte)Mathf.RoundToInt(Mathf.Clamp01(alpha) * 255f);
+                    Color32 c = new Color32(255, 255, 255, a);
+                    int row = y * 4;
+                    px[row] = px[row + 1] = px[row + 2] = px[row + 3] = c;
+                }
+                _aaTex.SetPixels32(px);
+                _aaTex.Apply(false, true);
+            }
+
+            Shader sh = Shader.Find("Sprites/Default");
+            if (sh != null)
+            {
+                _material = new Material(sh)
+                {
+                    name = "VectorTrajectories_RibbonAAMat",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    mainTexture = _aaTex,
+                    renderQueue = 3012
+                };
+            }
+            else
+            {
+                Material stockMat = MapView.fetch != null ? MapView.fetch.orbitLinesMaterial : null;
+                if (stockMat == null) return;
+                _material = new Material(stockMat)
+                {
+                    name = "VectorTrajectories_RibbonAAMat_Fallback",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    mainTexture = _aaTex,
+                    renderQueue = 3012
+                };
+            }
+            if (_material.HasProperty("_Color"))
+                _material.SetColor("_Color", Color.white);
+        }
+
+        private void OnEnable()
+        {
+            Camera.onPreCull += HandleCameraPreCull;
+        }
+
+        private void OnDisable()
+        {
+            Camera.onPreCull -= HandleCameraPreCull;
+            if (_renderer != null) _renderer.enabled = false;
+        }
+
         private void OnDestroy()
         {
+            Camera.onPreCull -= HandleCameraPreCull;
+            if (_material != null) Destroy(_material);
+            if (_aaTex != null) Destroy(_aaTex);
             if (_mesh != null) Destroy(_mesh);
             if (_meshGo != null) Destroy(_meshGo);
+            _material = null;
+            _aaTex = null;
             _mesh = null;
             _meshGo = null;
             _renderer = null;
         }
 
-        private void OnPreRender()
+        private void HandleCameraPreCull(Camera renderingCam)
         {
+            if (_lastEvaluatedFrame == Time.frameCount) return;
             if (_renderer == null || _mesh == null) return;
+
+            if (!MapView.MapIsEnabled)
+            {
+                if (_renderer.enabled) _renderer.enabled = false;
+                _lastSeq = -1;
+                _lastEvaluatedFrame = Time.frameCount;
+                return;
+            }
+
+            Camera cam = PlanetariumCamera.Camera;
+            Camera vecCam = MapView.fetch != null ? MapView.fetch.VectorCamera : null;
+            if (cam == null) return;
+            if (renderingCam != cam && renderingCam != vecCam) return;
+
+            _lastEvaluatedFrame = Time.frameCount;
 
             bool hasPlanOverlay = _showFootprint && _plan != null && _plan.Valid && _vessel != null &&
                                   _vessel.mainBody != null && _plan.BodyIndex == _vessel.mainBody.flightGlobalsIndex &&
@@ -106,7 +214,7 @@ namespace VectorTrajectories.Rendering
             bool hasTermOverlay = _termOverlay.Active && _vessel != null && _vessel.mainBody != null &&
                                   _termOverlay.BodyIndex == _vessel.mainBody.flightGlobalsIndex &&
                                   _termOverlay.HacRadiusMeters > 100.0;
-            bool show = MapView.MapIsEnabled && _cfg != null && (_cfg.DisplayTrajectories || hasPlanOverlay || hasTermOverlay) &&
+            bool show = _cfg != null && (_cfg.DisplayTrajectories || hasPlanOverlay || hasTermOverlay) &&
                         _vessel != null && ((_buf != null && _buf.PointCount >= 2) || hasPlanOverlay || hasTermOverlay);
             if (!show)
             {
@@ -115,28 +223,30 @@ namespace VectorTrajectories.Rendering
                 return;
             }
 
-            Camera cam = PlanetariumCamera.Camera;
             CelestialBody body = _vessel.mainBody;
-            if (cam == null || body == null || ((_buf == null || _buf.BodyIndex != body.flightGlobalsIndex) && !hasPlanOverlay && !hasTermOverlay))
+            if (body == null || ((_buf == null || _buf.BodyIndex != body.flightGlobalsIndex) && !hasPlanOverlay && !hasTermOverlay))
             {
                 if (_renderer.enabled) _renderer.enabled = false;
                 _lastSeq = -1;
                 return;
             }
 
-            if (_material == null && MapView.fetch != null)
+            if (_material == null)
             {
-                _material = MapView.fetch.orbitLinesMaterial;
-                _renderer.sharedMaterial = _material;
+                EnsureAaMaterial();
+                if (_material != null)
+                    _renderer.sharedMaterial = _material;
             }
 
             bool draw3D = MapView.Draw3DLines;
-            int desiredLayer = draw3D ? 24 : 31;
+            int desiredLayer = (draw3D && (cam.cullingMask & (1 << 31)) == 0) ? 24 : 31;
             if (_meshGo.layer != desiredLayer) _meshGo.layer = desiredLayer;
 
             Transform ct = cam.transform;
             Vector3 cPos = ct.position;
             Vector3 cFwd = ct.forward;
+            Vector3 cUp = ct.up;
+            Vector3 bodyScaled = (Vector3)ScaledSpace.LocalToScaledSpace(body.position);
             float fov = cam.fieldOfView;
             int sh = Math.Max(1, cam.pixelHeight);
             bool hasTgt = _target != null && _target.HasTarget && _target.Body == body;
@@ -156,14 +266,17 @@ namespace VectorTrajectories.Rendering
                 || body.flightGlobalsIndex != _lastBodyIdx
                 || _cfg.BodyFixedMode != _lastBodyFixed
                 || _cfg.DisplayComplete != _lastComplete
+                || Mathf.Abs(_sharedWidthScale - _lastWidthScale) > 0.005f
                 || draw3D != _lastDraw3D
                 || hasTgt != _lastHasTarget
                 || (hasTgt && (tgtLoc - _lastTgtLocal).sqrMagnitude > 1.0)
-                || (cPos - _lastCamPos).sqrMagnitude > 1e-6f
-                || (cFwd - _lastCamFwd).sqrMagnitude > 1e-6f
-                || Mathf.Abs(fov - _lastCamFov) > 0.01f
+                || (cPos - _lastCamPos).sqrMagnitude > 1e-12f
+                || (cFwd - _lastCamFwd).sqrMagnitude > 1e-12f
+                || (cUp - _lastCamUp).sqrMagnitude > 1e-12f
+                || (bodyScaled - _lastBodyScaled).sqrMagnitude > 1e-12f
+                || Mathf.Abs(fov - _lastCamFov) > 1e-4f
                 || sh != _lastScreenH
-                || ((_cfg.BodyFixedMode || hasPlanOverlay || hasTermOverlay) && now - _lastRebuildTime >= 0.06f);
+                || ((_cfg.BodyFixedMode || hasPlanOverlay || hasTermOverlay) && now - _lastRebuildTime >= 0.016f);
 
             if (!dirty) return;
 
@@ -176,19 +289,32 @@ namespace VectorTrajectories.Rendering
             _lastBodyIdx = body.flightGlobalsIndex;
             _lastBodyFixed = _cfg.BodyFixedMode;
             _lastComplete = _cfg.DisplayComplete;
+            _lastWidthScale = _sharedWidthScale;
             _lastDraw3D = draw3D;
             _lastHasTarget = hasTgt;
             _lastTgtLocal = tgtLoc;
             _lastCamPos = cPos;
             _lastCamFwd = cFwd;
+            _lastCamUp = cUp;
+            _lastBodyScaled = bodyScaled;
             _lastCamFov = fov;
             _lastScreenH = sh;
             _lastRebuildTime = now;
 
             _camPos = cPos;
             _camFwd = cFwd;
-            _camUp = ct.up;
+            _camUp = cUp;
             _pixelScale = 2f * Mathf.Tan(fov * 0.5f * Mathf.Deg2Rad) / sh;
+            if (vecCam != null)
+            {
+                _activeVecCamPos = vecCam.transform.position;
+                _activeZPlane2D = _activeVecCamPos.z + Mathf.Clamp(vecCam.nearClipPlane + (vecCam.farClipPlane - vecCam.nearClipPlane) * 0.25f, 1.0f, 200.0f);
+            }
+            else
+            {
+                _activeVecCamPos = new Vector3(Screen.width * 0.5f, sh * 0.5f, 0f);
+                _activeZPlane2D = Mathf.Min(400f, sh * 0.5f + 0.01f);
+            }
 
             RebuildMesh(cam, body, draw3D);
             _renderer.enabled = _tris.Count >= 3;
@@ -218,69 +344,45 @@ namespace VectorTrajectories.Rendering
 
             if (showTraj)
             {
-                int count = _buf.PointCount;
-                int runStartVert = -1;
-                Vector3 prevScaled = Vector3.zero;
-                bool hasPrev = false;
+                // Precompute ScaledSpace body origin + inverse scale ONCE -> 0 Unity P/Invokes inside sample loop!
+                double invScale = ScaledSpace.InverseScaleFactor;
+                Vector3 bodyScaled = ScaledSpace.LocalToScaledSpace(bodyPos);
+                float trajWidth = BaseRibbonWidth * _sharedWidthScale;
+                int count = Math.Min(_buf.PointCount, _runScaled.Length);
+                int runLen = 0;
 
                 for (int i = 0; i < count; i++)
                 {
                     TrajectorySample s = _buf.Points[i];
-                    if (!showVac && !s.IsAtmospheric)
+                    bool skip = (!showVac && !s.IsAtmospheric);
+                    if (skip || s.BreakRibbonBefore)
                     {
-                        hasPrev = false;
-                        runStartVert = -1;
-                        continue;
-                    }
-                    if (s.BreakRibbonBefore)
-                    {
-                        hasPrev = false;
-                        runStartVert = -1;
+                        if (runLen >= 2)
+                            AppendSmoothBisectorRun(cam, draw3D, runLen, trajWidth);
+                        runLen = 0;
+                        if (skip) continue;
                     }
 
                     Vector3d rel = bodyFixed ? QuatD.Rotate(rotDelta, s.BodyFixedRelPos) : s.InertialRelPos;
-                    double relMag = rel.magnitude;
-                    if (double.IsNaN(relMag) || double.IsInfinity(relMag) || (s.IsAtmospheric && relMag > maxAtmoDrawR))
+                    double relMagSq = rel.sqrMagnitude;
+                    if (double.IsNaN(relMagSq) || double.IsInfinity(relMagSq) || (s.IsAtmospheric && relMagSq > maxAtmoDrawR * maxAtmoDrawR))
                     {
-                        hasPrev = false;
-                        runStartVert = -1;
+                        if (runLen >= 2)
+                            AppendSmoothBisectorRun(cam, draw3D, runLen, trajWidth);
+                        runLen = 0;
                         continue;
                     }
 
-                    Vector3 curScaled = (Vector3)ScaledSpace.LocalToScaledSpace(bodyPos + rel);
-                    Color32 col = SampleColor32(in s);
-
-                    if (!hasPrev)
-                    {
-                        Vector3 nextScaled = curScaled;
-                        if (i + 1 < count)
-                        {
-                            TrajectorySample sn = _buf.Points[i + 1];
-                            Vector3d relN = bodyFixed ? QuatD.Rotate(rotDelta, sn.BodyFixedRelPos) : sn.InertialRelPos;
-                            double rNMag = relN.magnitude;
-                            if (!double.IsNaN(rNMag) && !double.IsInfinity(rNMag) && (!sn.IsAtmospheric || rNMag <= maxAtmoDrawR))
-                                nextScaled = (Vector3)ScaledSpace.LocalToScaledSpace(bodyPos + relN);
-                        }
-                        Vector3 syntheticPrev = curScaled - (nextScaled - curScaled);
-                        runStartVert = _verts.Count;
-                        PushRibbonEdgeScaled(cam, draw3D, syntheticPrev, curScaled, RibbonWidth, col);
-                        prevScaled = curScaled;
-                        hasPrev = true;
-                        continue;
-                    }
-
-                    int vIdx = _verts.Count;
-                    PushRibbonEdgeScaled(cam, draw3D, prevScaled, curScaled, RibbonWidth, col);
-
-                    if (vIdx - runStartVert >= 2)
-                    {
-                        int p0 = vIdx - 2;
-                        int p1 = vIdx - 1;
-                        _tris.Add(p0); _tris.Add(p1); _tris.Add(vIdx + 1);
-                        _tris.Add(p0); _tris.Add(vIdx + 1); _tris.Add(vIdx);
-                    }
-                    prevScaled = curScaled;
+                    _runScaled[runLen] = new Vector3(
+                        bodyScaled.x + (float)(rel.x * invScale),
+                        bodyScaled.y + (float)(rel.y * invScale),
+                        bodyScaled.z + (float)(rel.z * invScale));
+                    _runColors[runLen] = SampleColor32(in s);
+                    runLen++;
                 }
+
+                if (runLen >= 2)
+                    AppendSmoothBisectorRun(cam, draw3D, runLen, trajWidth);
 
                 // Impact crosshair (crisp red X pinned to exact planet surface)
                 if (_buf.HasImpact)
@@ -376,12 +478,122 @@ namespace VectorTrajectories.Rendering
                 _mesh.SetVertices(_verts);
                 _mesh.SetUVs(0, _uvs);
                 _mesh.SetColors(_colors);
-                _mesh.SetTriangles(_tris, 0, true);
+                _mesh.SetTriangles(_tris, 0, false);
+                if (draw3D)
+                    _mesh.bounds = new Bounds(_camPos, new Vector3(1e9f, 1e9f, 1e9f));
+                else
+                    _mesh.bounds = new Bounds(
+                        new Vector3(_activeVecCamPos.x, _activeVecCamPos.y, _activeZPlane2D),
+                        new Vector3(Screen.width * 4f + 4000f, Screen.height * 4f + 4000f, 10000f));
+            }
+        }
+
+        /// <summary>
+        /// Smooth bisector/miter-averaged ribbon strip matching MoarConics VectorOrbitRenderer
+        /// so tight S-turn reversals and vacuum-to-atmosphere handoffs stay 100% pinch-free.
+        /// </summary>
+        private void AppendSmoothBisectorRun(Camera cam, bool draw3D, int n, float width)
+        {
+            if (!draw3D)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    Vector3 pPrev = i > 0 ? _runScaled[i - 1] : (_runScaled[0] - (_runScaled[1] - _runScaled[0]));
+                    int vIdx = _verts.Count;
+                    PushRibbonEdgeScaled(cam, false, pPrev, _runScaled[i], width, _runColors[i]);
+                    if (i > 0)
+                    {
+                        int p0 = vIdx - 2;
+                        int p1 = vIdx - 1;
+                        _tris.Add(p0); _tris.Add(p1); _tris.Add(vIdx + 1);
+                        _tris.Add(p0); _tris.Add(vIdx + 1); _tris.Add(vIdx);
+                    }
+                }
+                return;
+            }
+
+            float halfWFactor = width * WidthAaScale * 0.5f * _pixelScale;
+            for (int i = 0; i < n; i++)
+                _runDepths[i] = Vector3.Dot(_runScaled[i] - _camPos, _camFwd);
+
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 p = _runScaled[i];
+                Vector3 toCam = p - _camPos;
+                Vector3 sPrev = Vector3.zero, sNext = Vector3.zero;
+                bool hPrev = false, hNext = false;
+
+                if (i > 0)
+                {
+                    Vector3 s = Vector3.Cross(p - _runScaled[i - 1], toCam);
+                    float sq = s.sqrMagnitude;
+                    if (sq > 1e-12f) { sPrev = s / Mathf.Sqrt(sq); hPrev = true; }
+                }
+                if (i < n - 1)
+                {
+                    Vector3 s = Vector3.Cross(_runScaled[i + 1] - p, toCam);
+                    float sq = s.sqrMagnitude;
+                    if (sq > 1e-12f) { sNext = s / Mathf.Sqrt(sq); hNext = true; }
+                }
+
+                Vector3 side;
+                float miter = 1f;
+                if (hPrev && hNext)
+                {
+                    Vector3 avg = sPrev + sNext;
+                    float aSq = avg.sqrMagnitude;
+                    if (aSq > 1e-6f)
+                    {
+                        side = avg / Mathf.Sqrt(aSq);
+                        float dot = Vector3.Dot(side, sNext);
+                        if (dot > 0.45f) miter = Mathf.Min(1.5f, 1f / dot);
+                    }
+                    else side = sNext;
+                }
+                else if (hNext) side = sNext;
+                else if (hPrev) side = sPrev;
+                else side = _camUp;
+
+                _runSides[i] = side * miter;
+            }
+
+            int prev0 = -1, prev1 = -1;
+            const float nearZ = 0.08f;
+            for (int i = 0; i < n - 1; i++)
+            {
+                float da = _runDepths[i], db = _runDepths[i + 1];
+                if (da <= nearZ || db <= nearZ) { prev0 = -1; continue; }
+
+                if (prev0 < 0)
+                {
+                    Vector3 offA = _runSides[i] * (da * halfWFactor);
+                    prev0 = _verts.Count; prev1 = prev0 + 1;
+                    _verts.Add(_runScaled[i] - offA);
+                    _verts.Add(_runScaled[i] + offA);
+                    _uvs.Add(new Vector2(0.5f, 0.04f));
+                    _uvs.Add(new Vector2(0.5f, 0.96f));
+                    _colors.Add(_runColors[i]);
+                    _colors.Add(_runColors[i]);
+                }
+
+                Vector3 offB = _runSides[i + 1] * (db * halfWFactor);
+                int n0 = _verts.Count, n1 = n0 + 1;
+                _verts.Add(_runScaled[i + 1] - offB);
+                _verts.Add(_runScaled[i + 1] + offB);
+                _uvs.Add(new Vector2(0.5f, 0.04f));
+                _uvs.Add(new Vector2(0.5f, 0.96f));
+                _colors.Add(_runColors[i + 1]);
+                _colors.Add(_runColors[i + 1]);
+
+                _tris.Add(prev0); _tris.Add(prev1); _tris.Add(n0);
+                _tris.Add(n0); _tris.Add(prev1); _tris.Add(n1);
+                prev0 = n0; prev1 = n1;
             }
         }
 
         private void PushRibbonEdgeScaled(Camera cam, bool draw3D, Vector3 p0, Vector3 p1, float width, Color32 col)
         {
+            float aaWidth = width * WidthAaScale;
             Vector3 vA, vB;
             if (draw3D)
             {
@@ -396,7 +608,7 @@ namespace VectorTrajectories.Rendering
                 {
                     Vector3 side = Vector3.Cross(p1 - p0, toCam);
                     float sMag = side.magnitude;
-                    float halfW = depth * _pixelScale * (width * 0.5f);
+                    float halfW = depth * _pixelScale * (aaWidth * 0.5f);
                     Vector3 off = sMag > 1e-6f ? (side * (halfW / sMag)) : (_camUp * halfW);
                     vA = p1 + off;
                     vB = p1 - off;
@@ -409,10 +621,10 @@ namespace VectorTrajectories.Rendering
                 Vector2 dir = new Vector2(s1.y - s0.y, s0.x - s1.x);
                 float mag = dir.magnitude;
                 Vector3 off = mag > 1e-4f
-                    ? new Vector3(dir.x / mag * (width * 0.5f), dir.y / mag * (width * 0.5f), 0f)
-                    : new Vector3(0f, width * 0.5f, 0f);
+                    ? new Vector3(dir.x / mag * (aaWidth * 0.5f), dir.y / mag * (aaWidth * 0.5f), 0f)
+                    : new Vector3(0f, aaWidth * 0.5f, 0f);
 
-                float zPlane = Screen.height * 0.5f + 0.01f;
+                float zPlane = _activeZPlane2D;
                 s0.z = s0.z >= 0.15f ? zPlane : -zPlane;
                 s1.z = s1.z >= 0.15f ? zPlane : -zPlane;
 
@@ -424,8 +636,8 @@ namespace VectorTrajectories.Rendering
 
             _verts.Add(vA);
             _verts.Add(vB);
-            _uvs.Add(new Vector2(0.8f, 0f));
-            _uvs.Add(new Vector2(0.8f, 1f));
+            _uvs.Add(new Vector2(0.5f, 0.04f));
+            _uvs.Add(new Vector2(0.5f, 0.96f));
             _colors.Add(col);
             _colors.Add(col);
         }

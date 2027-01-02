@@ -84,7 +84,7 @@ namespace VectorTrajectories.Core
         public bool Enabled;                 // True when FNPEG / S-turn energy guidance is active
         public bool UseAutoAoASchedule;      // True = Mach/Energy scheduled AoA from MaxAoA + polar; False = legacy 4-band DescentProfile
         public EntryVehicleClass VehicleClass;
-        public double MaxAoADeg;             // User max AoA (e.g. 40 Spaceplane, 65 Starship, 18 Capsule)
+        public double MaxAoADeg;             // User AoA limit: MAX AoA for Spaceplane (40)/Capsule (18); MIN AoA floor [MinAoA..85] for Starship (60)
         public double MaxBankRad;            // Max bank magnitude in radians
         public double FixedBankCos;          // Used when no landing target is set
         public double CorridorDeg;           // Crossrange azimuth deadband half-width at hypersonic Mach
@@ -97,7 +97,7 @@ namespace VectorTrajectories.Core
         public Vector3d SkyGateBodyLocalPos; // Exact body-local position of Runway Imaginary Line Sky Gate (FAF)
         public bool InvertLift;              // User lift polarity invert toggle
         public bool EnableOnlineAeroBias;    // Feed live (kD, kL) aero estimator into predictor
-        public bool EnableAoAModulation;     // Secondary AoA energy trim within [minAoA..MaxAoA] when bank saturates
+        public bool EnableAoAModulation;     // Secondary AoA energy trim (Spaceplane [min..MaxAoA], Starship upward drag-brake [MinAoA..85]) when bank saturates
         public bool ShowFootprint;           // Render reachable landing footprint + reversal markers on Map View
         public int InitialBankSign;          // Current vessel/controller bank sign (+1 R, -1 L) for smooth reversal continuity
     }

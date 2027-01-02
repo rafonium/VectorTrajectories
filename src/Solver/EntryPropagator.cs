@@ -248,33 +248,129 @@ namespace VectorTrajectories.Solver
                 }
             }
 
-            // Secondary AoA Energy Modulation (crucial for Starship belly-flop or saturated spaceplanes!):
-            // If bank saturated against 0 deg (falling short) or MaxBank (overshooting), test 1-2 AoA trim trials!
+            // Secondary AoA Energy Modulation (crucial for Starship [MinAoA..85] drag-braking or saturated spaceplanes!):
+            // - Spaceplane / Capsule: +/-6 deg trim when bank saturates against 0 deg or MaxBank.
+            // - Starship: MinAoA is a hard lower floor! On overshoot (satLong), bracketed upward pitch-up toward 85 deg
+            //   acts as a massive aerodynamic speedbrake; on undershoot (satShort), never dips below MinAoA (only pitches
+            //   slightly up toward BestLdAoA if MinAoA was set below actual peak-L/D!).
             double bestAoATrim = 0.0;
             bool satShort = bestS <= 0.02 && bestE < -tol * 1.5;
             bool satLong = bestS >= maxBank - 0.02 && bestE > tol * 1.5;
+            bool isStarship = req.Energy.VehicleClass == EntryVehicleClass.Starship;
+            double starshipMinAoA = Math.Max(4.0, Math.Min(85.0, req.Energy.MaxAoADeg));
+            double starshipMaxUpTrim = isStarship ? Math.Max(0.0, 85.0 - starshipMinAoA) : 0.0;
+
             if (req.Energy.EnableAoAModulation && req.Energy.UseAutoAoASchedule && (satShort || satLong))
             {
-                double maxTrim = req.Energy.VehicleClass == EntryVehicleClass.Starship ? 12.0 : 6.0;
-                // Overshooting -> increase AoA (more drag) if room, or decrease L/D; Undershooting -> lower AoA toward best L/D!
-                double candTrim = satLong ? maxTrim : -maxTrim;
-                TrialResult tA = SimulateTrial(
-                    far, req, in patch, in polar, entryPos, entryVel, entryUT, maxEndUT, invMass,
-                    invBodyRot, refLocalPos, refLocalVel, bestS, sigmaF, candTrim,
-                    enableSTurns: true, forcedSign: req.Energy.InitialBankSign,
-                    dragBias: dragBias, liftBias: liftBias,
-                    outBuf: null, previewPts: null, previewCap: 0, out _);
-
-                if (Math.Abs(tA.DownrangeErrMeters) < bestAbsE)
+                if (isStarship)
                 {
-                    if (bestE * tA.DownrangeErrMeters <= 0.0)
+                    if (satLong && starshipMaxUpTrim > 1.0)
                     {
-                        double frac = Math.Max(0.1, Math.Min(0.95, Math.Abs(bestE) / Math.Max(1.0, Math.Abs(bestE - tA.DownrangeErrMeters))));
-                        bestAoATrim = candTrim * frac;
+                        double trimBestErr = bestE;
+                        double trimBestAbs = bestAbsE;
+                        double probe1 = Math.Min(starshipMaxUpTrim, Math.Max(10.0, starshipMaxUpTrim * 0.58));
+
+                        TrialResult t1 = SimulateTrial(
+                            far, req, in patch, in polar, entryPos, entryVel, entryUT, maxEndUT, invMass,
+                            invBodyRot, refLocalPos, refLocalVel, bestS, sigmaF, probe1,
+                            enableSTurns: true, forcedSign: req.Energy.InitialBankSign,
+                            dragBias: dragBias, liftBias: liftBias,
+                            outBuf: null, previewPts: null, previewCap: 0, out _);
+                        double e1 = t1.DownrangeErrMeters;
+                        if (Math.Abs(e1) < trimBestAbs) { trimBestAbs = Math.Abs(e1); trimBestErr = e1; bestAoATrim = probe1; }
+
+                        double loT = 0.0, loTE = bestE, hiT = probe1, hiTE = e1;
+                        bool brk = bestE * e1 <= 0.0;
+
+                        if (!brk && e1 > tol && probe1 < starshipMaxUpTrim - 1.0)
+                        {
+                            TrialResult t2 = SimulateTrial(
+                                far, req, in patch, in polar, entryPos, entryVel, entryUT, maxEndUT, invMass,
+                                invBodyRot, refLocalPos, refLocalVel, bestS, sigmaF, starshipMaxUpTrim,
+                                enableSTurns: true, forcedSign: req.Energy.InitialBankSign,
+                                dragBias: dragBias, liftBias: liftBias,
+                                outBuf: null, previewPts: null, previewCap: 0, out _);
+                            double e2 = t2.DownrangeErrMeters;
+                            if (Math.Abs(e2) < trimBestAbs) { trimBestAbs = Math.Abs(e2); trimBestErr = e2; bestAoATrim = starshipMaxUpTrim; }
+                            if (e1 * e2 <= 0.0)
+                            {
+                                loT = probe1; loTE = e1; hiT = starshipMaxUpTrim; hiTE = e2;
+                                brk = true;
+                            }
+                        }
+
+                        if (brk && trimBestAbs > tol)
+                        {
+                            for (int it = 0; it < 2; it++)
+                            {
+                                double dTE = hiTE - loTE;
+                                double frac = Math.Abs(dTE) > 1.0 ? (-loTE / dTE) : 0.5;
+                                if (double.IsNaN(frac) || frac < 0.15 || frac > 0.85) frac = 0.5;
+                                double midT = loT + (hiT - loT) * frac;
+                                TrialResult tM = SimulateTrial(
+                                    far, req, in patch, in polar, entryPos, entryVel, entryUT, maxEndUT, invMass,
+                                    invBodyRot, refLocalPos, refLocalVel, bestS, sigmaF, midT,
+                                    enableSTurns: true, forcedSign: req.Energy.InitialBankSign,
+                                    dragBias: dragBias, liftBias: liftBias,
+                                    outBuf: null, previewPts: null, previewCap: 0, out _);
+                                double eM = tM.DownrangeErrMeters;
+                                if (Math.Abs(eM) < trimBestAbs) { trimBestAbs = Math.Abs(eM); trimBestErr = eM; bestAoATrim = midT; }
+                                if (trimBestAbs <= tol) break;
+                                if (loTE * eM <= 0.0) { hiT = midT; hiTE = eM; }
+                                else { loT = midT; loTE = eM; }
+                            }
+                        }
+
+                        bestE = trimBestErr;
+                        bestAbsE = trimBestAbs;
                     }
-                    else
+                    else if (satShort && polar.Valid && polar.BestLdAoADeg > starshipMinAoA + 1.5)
                     {
-                        bestAoATrim = candTrim;
+                        // Rare case: user set MinAoA below actual peak-L/D angle -> gently pitch UP toward BestLdAoA
+                        // (strictly respecting MinAoA floor!)
+                        double candTrim = Math.Min(starshipMaxUpTrim, Math.Min(15.0, polar.BestLdAoADeg - starshipMinAoA));
+                        TrialResult tA = SimulateTrial(
+                            far, req, in patch, in polar, entryPos, entryVel, entryUT, maxEndUT, invMass,
+                            invBodyRot, refLocalPos, refLocalVel, bestS, sigmaF, candTrim,
+                            enableSTurns: true, forcedSign: req.Energy.InitialBankSign,
+                            dragBias: dragBias, liftBias: liftBias,
+                            outBuf: null, previewPts: null, previewCap: 0, out _);
+                        if (Math.Abs(tA.DownrangeErrMeters) < bestAbsE)
+                        {
+                            if (bestE * tA.DownrangeErrMeters <= 0.0)
+                            {
+                                double frac = Math.Max(0.1, Math.Min(0.95, Math.Abs(bestE) / Math.Max(1.0, Math.Abs(bestE - tA.DownrangeErrMeters))));
+                                bestAoATrim = candTrim * frac;
+                            }
+                            else
+                            {
+                                bestAoATrim = candTrim;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    double maxTrim = 6.0;
+                    double candTrim = satLong ? maxTrim : -maxTrim;
+                    TrialResult tA = SimulateTrial(
+                        far, req, in patch, in polar, entryPos, entryVel, entryUT, maxEndUT, invMass,
+                        invBodyRot, refLocalPos, refLocalVel, bestS, sigmaF, candTrim,
+                        enableSTurns: true, forcedSign: req.Energy.InitialBankSign,
+                        dragBias: dragBias, liftBias: liftBias,
+                        outBuf: null, previewPts: null, previewCap: 0, out _);
+
+                    if (Math.Abs(tA.DownrangeErrMeters) < bestAbsE)
+                    {
+                        if (bestE * tA.DownrangeErrMeters <= 0.0)
+                        {
+                            double frac = Math.Max(0.1, Math.Min(0.95, Math.Abs(bestE) / Math.Max(1.0, Math.Abs(bestE - tA.DownrangeErrMeters))));
+                            bestAoATrim = candTrim * frac;
+                        }
+                        else
+                        {
+                            bestAoATrim = candTrim;
+                        }
                     }
                 }
             }
@@ -284,15 +380,32 @@ namespace VectorTrajectories.Solver
             sol.SigmaFRad = sigmaF;
             sol.AoATrimDeg = bestAoATrim;
             sol.SaturatedShort = satShort;
-            sol.SaturatedLong = satLong;
+            sol.SaturatedLong = isStarship && req.Energy.EnableAoAModulation && req.Energy.UseAutoAoASchedule && starshipMaxUpTrim > 1.0
+                ? (satLong && bestAoATrim >= starshipMaxUpTrim - 0.5 && bestE > tol * 1.5)
+                : satLong;
 
-            // Corridor headroom percentage: 0% = pinned at 0 deg (zero short margin), 50% = dead-center, 100% = pinned at MaxBank
+            // Corridor headroom percentage: 0% = pinned at 0 deg (zero short margin), 50% = dead-center, 100% = pinned at max drag
             double cMax = 1.0;
             double cMin = Math.Cos(maxBank);
             double cSol = Math.Cos(bestS);
-            sol.CorridorMarginPct = (cMax - cMin) > 1e-4
-                ? Math.Max(0.0, Math.Min(100.0, ((cMax - cSol) / (cMax - cMin)) * 100.0))
-                : 50.0;
+            double bankFrac = (cMax - cMin) > 1e-4
+                ? Math.Max(0.0, Math.Min(1.0, (cMax - cSol) / (cMax - cMin)))
+                : 0.5;
+            if (isStarship && req.Energy.EnableAoAModulation && req.Energy.UseAutoAoASchedule && starshipMaxUpTrim > 1.0)
+            {
+                // Preserve low-bank short-range margin [0..50%] verbatim; map upper half [50..100%] cleanly across
+                // high bank + upward AoA drag-braking [MinAoA..85 deg] so active AoA braking isn't falsely flagged TIGHT CORR!
+                double wAoA = Math.Min(0.30, (starshipMaxUpTrim / 45.0) * 0.30);
+                double aoaFrac = Math.Max(0.0, Math.Min(1.0, bestAoATrim / starshipMaxUpTrim));
+                double bankShare = bankFrac <= 0.5
+                    ? bankFrac
+                    : (0.5 + (bankFrac - 0.5) * 2.0 * (0.5 - wAoA));
+                sol.CorridorMarginPct = Math.Max(0.0, Math.Min(100.0, (bankShare + aoaFrac * wAoA) * 100.0));
+            }
+            else
+            {
+                sol.CorridorMarginPct = bankFrac * 100.0;
+            }
             return sol;
         }
 
@@ -1014,7 +1127,9 @@ namespace VectorTrajectories.Solver
             {
                 double sos = req.StockData != null ? Math.Max(50.0, req.StockData.SampleSpeedOfSound(alt)) : 300.0;
                 double mach = airSpd / sos;
-                double bestLd = polar.Valid ? polar.BestLdAoADeg : Math.Min(req.Energy.MaxAoADeg, 15.0);
+                double bestLd = polar.Valid
+                    ? polar.BestLdAoADeg
+                    : (req.Energy.VehicleClass == EntryVehicleClass.Starship ? req.Energy.MaxAoADeg : Math.Min(req.Energy.MaxAoADeg, 15.0));
                 aoaRad = AeroPolarSolver.EvaluateScheduledAoARad(req.Energy.VehicleClass, mach, req.Energy.MaxAoADeg, bestLd, aoaTrimDeg);
             }
             else
